@@ -1,6 +1,6 @@
-# [GEMMA4_MEMORILLA_PATCH]
-import apply_gemma4_patch
-apply_gemma4_patch.install_runtime_monkeypatch()
+# [QWEN4_MEMORILLA_PATCH]
+import apply_qwen4_patch
+apply_qwen4_patch.install_runtime_monkeypatch()
 """Train a Memorilla memory module against a frozen decoder.
 
 One entry point covers every recipe: pass any list of dataset configs with --datasets, warm-start from an earlier

@@ -1,6 +1,6 @@
-# [GEMMA4_MEMORILLA_PATCH]
-import apply_gemma4_patch
-apply_gemma4_patch.install_runtime_monkeypatch()
+# [QWEN4_MEMORILLA_PATCH]
+import apply_qwen4_patch
+apply_qwen4_patch.install_runtime_monkeypatch()
 """Evaluate a trained memory module: generate with a frozen vLLM decoder, then score.
 
 Registered benchmarks follow their evaluation protocol (--benchmark <name|all>); any other dataset split can be
