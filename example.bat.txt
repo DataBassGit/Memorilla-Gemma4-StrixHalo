@@ -137,3 +137,48 @@ python stanford_eval_gemma4.py score --output_dir results\stanford_ep04
 # 3. Sanity check on PMv2
 python stanford_eval_gemma4.py judge --output_dir results\stanford_ep04 --benchmark pmv2 --conditions memory shuffled
 python stanford_eval_gemma4.py score --output_dir results\stanford_ep04
+
+
+# ==============================================================================
+# Qwen4-35B-A3B Memorilla Curriculum + Post-Stage-3 PV4 & PMv2 Personalization
+# ==============================================================================
+# Note: Once Stage 3 finishes (`runs\qwen4_stage3\epoch-04\memory.pt`), run the
+# two upstream personalization fine-tuning stages independently (each branches
+# from Stage 3 for 5 epochs at effective batch size 8 x 2 = 16, lr = 1.0e-4).
+# Pass `--data_repo .\data` instead of `.\data_subsampled` if you want to train
+# on 100% of PV4 (15,058 rows) or PMv2 (18,521 rows) rather than the 2,500-row split.
+
+# ------------------------------------------------------------------------------
+# Qwen4 Stage 4a: PersonalizationV4 (PV4) Continued Fine-Tuning (5 Epochs)
+#    Press Ctrl+C at any time to pause; re-running auto-resumes from last.ckpt.
+# ------------------------------------------------------------------------------
+$env:HIP_VISIBLE_DEVICES = "0"
+$env:TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL = "1"
+$env:PYTORCH_HIP_ALLOC_CONF = "garbage_collection_threshold:0.6"
+$env:MEMORILLA_VRAM_FRACTION = "0.65"
+$env:MEMORILLA_QWEN4_REVISION = "v1.4"
+$env:MEMORILLA_FREEZE_PERCEIVER = "0"
+$env:MEMORILLA_CKPT_EVERY_N_LAYERS = "1"
+$env:MEMORILLA_STAGE_DIR = ".\runs\qwen4_personalization_pv4"
+
+python train.py --config configs/personalization_pv4_qwen4_10pct.yaml `
+    --init_memory .\runs\qwen4_stage3\epoch-04\memory.pt `
+    --output_dir .\runs\qwen4_personalization_pv4 `
+    --devices 1 `
+    --attn_implementation sdpa
+
+# ------------------------------------------------------------------------------
+# Qwen4 Stage 4b: PersonaMem-v2 (PMv2) Continued Fine-Tuning (5 Epochs)
+#    Branches independently from Stage 3 (`runs\qwen4_stage3\epoch-04\memory.pt`).
+# ------------------------------------------------------------------------------
+$env:MEMORILLA_FREEZE_PERCEIVER = "0"
+$env:MEMORILLA_STAGE_DIR = ".\runs\qwen4_personalization_pmv2"
+
+python train.py --config configs/personalization_pmv2_qwen4_10pct.yaml `
+    --init_memory .\runs\qwen4_stage3\epoch-04\memory.pt `
+    --output_dir .\runs\qwen4_personalization_pmv2 `
+    --devices 1 `
+    --attn_implementation sdpa
+
+# (Gemma 4 equivalents: configs/personalization_pv4_gemma4_10pct.yaml and
+#  configs/personalization_pmv2_gemma4_10pct.yaml)

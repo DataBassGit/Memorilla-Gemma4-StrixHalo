@@ -173,7 +173,7 @@ def _int4_experts_forward(
         counts_cpu = counts.tolist()
 
     final_hidden_states = torch.zeros_like(hidden_flat)
-    EXPERT_CHUNK = 16
+    EXPERT_CHUNK = 32
 
     for start_e in range(0, E_active, EXPERT_CHUNK):
         end_e = min(start_e + EXPERT_CHUNK, E_active)
@@ -1203,6 +1203,10 @@ def _patch_qwen4_tokenizer_instance(tok):
 
 def install_runtime_monkeypatch() -> None:
     if torch.cuda.is_available():
+        try:
+            torch.backends.cuda.preferred_blas_library('cublas')
+        except Exception:
+            pass
         vram_frac = float(os.environ.get("MEMORILLA_VRAM_FRACTION", "0.65"))
         try:
             torch.cuda.set_per_process_memory_fraction(vram_frac)

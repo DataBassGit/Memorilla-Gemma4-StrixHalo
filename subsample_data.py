@@ -39,6 +39,10 @@ STAGE3_DATASETS = [
     "lamp7",
 ]
 
+# Post-Stage-3 single-benchmark personalization stages (configs/personalization_{pv4,pmv2}.yaml)
+PERSONALIZATION_PV4_DATASETS = ["pv4"]
+PERSONALIZATION_PMV2_DATASETS = ["pmv2"]
+
 
 def ensure_available_splits(dataset_name: str, candidate_splits=("train", "validation", "test")) -> str:
     """
@@ -356,14 +360,24 @@ if __name__ == "__main__":
     parser.add_argument("--ratio", "--fraction", dest="fraction", type=float, default=0.10)
     parser.add_argument("--min_train_rows", type=int, default=2500)
     parser.add_argument("--seed", type=int, default=23)
+    parser.add_argument("--datasets", nargs="+", default=None, help="Optional subset of dataset configs to process.")
     parser.add_argument("--force", action="store_true")
     cli_args = parser.parse_args()
 
     OUTPUT_REPO = cli_args.output_dir
     os.makedirs(OUTPUT_REPO, exist_ok=True)
 
-    # Deduplicate across stages (e.g., pubmedqa appears in both Stage 2 and Stage 3)
-    all_datasets = list(dict.fromkeys(STAGE1_DATASETS + STAGE2_DATASETS + STAGE3_DATASETS))
+    # Deduplicate across stages (e.g., pubmedqa appears in Stage 2 & 3; pv4/pmv2 appear in Stage 3 & Personalization)
+    default_datasets = list(
+        dict.fromkeys(
+            STAGE1_DATASETS
+            + STAGE2_DATASETS
+            + STAGE3_DATASETS
+            + PERSONALIZATION_PV4_DATASETS
+            + PERSONALIZATION_PMV2_DATASETS
+        )
+    )
+    all_datasets = list(dict.fromkeys(cli_args.datasets)) if cli_args.datasets else default_datasets
     suite_t0 = time.monotonic()
     processed_count = 0
     skipped_count = 0

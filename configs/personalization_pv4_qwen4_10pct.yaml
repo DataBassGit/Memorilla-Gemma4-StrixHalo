@@ -1,0 +1,28 @@
+# Save as configs/personalization_pv4_qwen4_10pct.yaml
+# Adapts upstream configs/personalization_pv4.yaml (continued fine-tuning from Stage 3 on PV4, 5 epochs)
+# Note: Pass `--data_repo ./data` on the CLI to train on all 15,058 full PV4 rows instead of the 2,500-row subsample.
+decoder: "nokeepai/Qwen4-35B-A3B-Unbound-FP8"
+encoder: "Qwen/Qwen3-Embedding-4B"
+attn_implementation: "sdpa"
+
+# Continue from completed Stage 3 checkpoint (or override via --init_memory with best Stage 3 epoch on pv4 val)
+init_memory: "runs/qwen4_stage3/epoch-04/memory.pt"
+data_repo: "./data_subsampled"
+datasets:
+  - "pv4"
+output_dir: "runs/qwen4_personalization_pv4"
+
+num_memories: 16
+
+# Single-device batching (Matches official personalization_pv4 effective batch size: 2 x 2 x 4 = 16 -> 8 x 2 x 1 = 16)
+devices: 1
+strategy: "auto"
+num_workers: 0
+batch_size: 8
+gradient_accumulation_steps: 2
+max_epochs: 5
+
+# Official personalization fine-tuning learning rate and regularization (bf16-mixed)
+learning_rate: 1.0e-4
+weight_decay: 0.01
+seed: 23
