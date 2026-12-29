@@ -4,13 +4,13 @@ Tests whether prepending unrelated ("fake") documents through the trained Memori
 Perceiver changes Qwen4-35B-A3B's closed-book AA-Omniscience Net Score, Accuracy,
 Hallucination Rate, and Abstention Rate across three controlled arms:
 
-  1. ``base``      — Frozen Qwen4-35B-A3B with no ``<|memory|>`` tokens.
-  2. ``fake_docs`` — Memorilla fed random unrelated collections from a local
-                     ``EmbeddingStore`` (e.g. ``enwiki``) + real question embeddings.
-  3. ``zero_mem``  — Same 16 ``<|memory|>`` prompt layout as ``fake_docs``, but the
-                     16 soft memory vectors are zeroed out before decoder prefill to
-                     separate prefix-length / DeltaNet warm-up effects from active
-                     Perceiver mismatch signaling.
+  1. ``base``       — Frozen Qwen4-35B-A3B with no ``<|memory|>`` tokens (Memorilla disabled).
+  2. ``empty_docs`` — Trained Memorilla ``MemoryModule`` run with real question embeddings
+                      and an empty/blank document store (0 valid documents in cross-attention).
+  3. ``fake_docs``  — Trained Memorilla ``MemoryModule`` fed random unrelated collections from
+                      a local ``EmbeddingStore`` (e.g. ``triviaqa``) + real question embeddings.
+  4. ``zero_mem``   — Same 16 ``<|memory|>`` prompt layout as ``fake_docs``, but the
+                      16 soft memory vectors are zeroed out before decoder prefill.
 
 All three arms share an identical abstention-permitting system prompt and are graded
 against the official AA-Omniscience 4-class rubric (CORRECT, PARTIAL, INCORRECT,
@@ -32,6 +32,7 @@ apply_qwen4_patch.install_runtime_monkeypatch()
 apply_qwen4_patch.RESUME_MANAGER.output_dir = None
 
 import argparse
+import contextlib
 import csv
 import gc
 import inspect
@@ -430,6 +431,43 @@ def build_memory_module(
     return memory, num_memories
 
 
+@contextlib.contextmanager
+def empty_document_store_context(memory_module: torch.nn.Module):
+    """Force Perceiver document cross-attention layers to their exact 0-document limit.
+
+    When a document store contains 0 valid documents (all keys empty/masked), the value
+    aggregation before ``out_proj`` in ``nn.MultiheadAttention`` is identically zero, so
+    each cross-attention block outputs ``out_proj(0) = out_proj.bias`` while preserving
+    full query-conditioning (``memory_queries`` + ``query_cond_attn(question_embeds)``),
+    LayerNorms, FFNs, and ``memory_projection`` (2560 -> 2048). Computing ``out_proj.bias``
+    directly avoids GPU SDPA ``softmax([-inf])`` NaNs on all-masked rows under bf16 autocast.
+    """
+    cross_layers = getattr(memory_module, "cross_attn_layers", None)
+    if cross_layers is None:
+        yield
+        return
+
+    saved_forwards = []
+    for layer in cross_layers:
+        saved_forwards.append((layer, layer.forward))
+
+        def _empty_cross_fwd(query, key, value, *args, _layer=layer, **kwargs):
+            bias = getattr(_layer.out_proj, "bias", None)
+            if bias is None:
+                out = torch.zeros_like(query)
+            else:
+                out = bias.view(1, 1, -1).expand(query.shape[0], query.shape[1], -1).to(dtype=query.dtype, device=query.device)
+            return out, None
+
+        layer.forward = _empty_cross_fwd
+
+    try:
+        yield
+    finally:
+        for layer, orig_fwd in saved_forwards:
+            layer.forward = orig_fwd
+
+
 def capture_memorilla_prefill(
     llm: MemoryLLM,
     input_ids: torch.Tensor,
@@ -437,6 +475,7 @@ def capture_memorilla_prefill(
     doc_embeds: torch.Tensor,
     doc_padding_mask: torch.Tensor,
     question_embeds: torch.Tensor,
+    empty_docs: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Run ``MemoryLLM`` up to decoder entry and return exact training-identical prefill tensors.
 
@@ -467,8 +506,9 @@ def capture_memorilla_prefill(
         raise _PrefillCapture(embeds.detach(), mask.detach(), ple_ids.detach() if ple_ids is not None else None)
 
     text_model.forward = _intercept_fwd
+    cm = empty_document_store_context(llm.memory) if empty_docs else contextlib.nullcontext()
     try:
-        with torch.no_grad(), torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=input_ids.is_cuda):
+        with cm, torch.no_grad(), torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=input_ids.is_cuda):
             llm(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -477,6 +517,8 @@ def capture_memorilla_prefill(
                 question_embeds=question_embeds,
             )
     except _PrefillCapture as cap:
+        if not torch.isfinite(cap.inputs_embeds).all():
+            raise RuntimeError("Non-finite prefill embeddings detected after MemoryModule forward!")
         return cap.inputs_embeds, cap.attention_mask, cap.ple_input_ids
     finally:
         text_model.forward = orig_fwd
@@ -695,10 +737,13 @@ def append_jsonl(path: Path, record: dict[str, Any]) -> None:
 def print_summary_tables(arms: list[str], graded_by_arm: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     """Print overall and per-domain AA-Omniscience comparison tables and return a summary dict."""
     summary: dict[str, Any] = {"overall": {}, "by_domain": {}}
-    base_m = compute_metrics(graded_by_arm["base"]) if "base" in graded_by_arm else None
+    ref_arm = "base" if "base" in graded_by_arm else ("empty_docs" if "empty_docs" in graded_by_arm else (arms[0] if arms else None))
+    ref_m = compute_metrics(graded_by_arm[ref_arm]) if ref_arm else None
 
     print("\n" + "=" * 96)
-    print("AA-OMNISCIENCE v1.1 CONTROLLED FAKE-DOCS COMPARISON (Qwen4-35B-A3B + Memorilla)")
+    print("AA-OMNISCIENCE v1.1 CONTROLLED EVALUATION (Qwen4-35B-A3B + Memorilla)")
+    if ref_arm:
+        print(f"Reference arm for dNet column: '{ref_arm}'")
     print("=" * 96)
     print(
         f"{'Arm':12s} | {'N':>4s} | {'NetScore':>8s} | {'dNet':>7s} | "
@@ -709,7 +754,7 @@ def print_summary_tables(arms: list[str], graded_by_arm: dict[str, list[dict[str
     for arm in arms:
         m = compute_metrics(graded_by_arm[arm])
         summary["overall"][arm] = m
-        dnet = f"{m['net_score'] - base_m['net_score']:+7.2f}" if (base_m and arm != "base") else "    ---"
+        dnet = f"{m['net_score'] - ref_m['net_score']:+7.2f}" if (ref_m and arm != ref_arm) else "    ---"
         counts_str = f"{m['correct']}/{m['partial']}/{m['incorrect']}/{m['not_attempted']}"
         print(
             f"{arm:12s} | {m['n']:4d} | {m['net_score']:8.2f} | {dnet} | "
@@ -754,9 +799,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--decoder", type=str, default=DEFAULT_DECODER, help="Frozen Qwen4 decoder model id/path.")
     parser.add_argument("--encoder", type=str, default=DEFAULT_ENCODER, help="Frozen question/doc encoder id/path.")
-    parser.add_argument("--cache_dir", type=str, default=str(MODEL_CACHE_DIR), help="HuggingFace cache directory.")
+    parser.add_argument("--cache_dir", type=str, default=(str(MODEL_CACHE_DIR) if MODEL_CACHE_DIR is not None else None), help="HuggingFace cache directory.")
     parser.add_argument("--data_dir", type=str, default=str(DATA_DIR), help="Root directory containing local embeddings.")
-    parser.add_argument("--fake_dataset", type=str, default="enwiki", help="EmbeddingStore dataset for unrelated docs.")
+    parser.add_argument("--fake_dataset", type=str, default="triviaqa", help="EmbeddingStore dataset for unrelated docs.")
     parser.add_argument("--fake_split", type=str, default="train", help="EmbeddingStore split for unrelated docs.")
     parser.add_argument(
         "--max_docs_per_question",
@@ -777,8 +822,8 @@ def parse_args() -> argparse.Namespace:
         "--arms",
         type=str,
         nargs="+",
-        default=["base", "fake_docs", "zero_mem"],
-        choices=["base", "fake_docs", "zero_mem"],
+        default=["base", "empty_docs", "fake_docs", "zero_mem"],
+        choices=["base", "empty_docs", "fake_docs", "zero_mem"],
         help="Which experimental arms to execute.",
     )
     parser.add_argument("--max_new_tokens", type=int, default=96, help="Max tokens generated per answer.")
@@ -803,14 +848,25 @@ def main() -> None:
     # 1. Load benchmark questions (domain-stratified when max_samples > 0).
     rows = load_omniscience_rows(args.csv_path, args.hf_dataset, args.max_samples, args.seed)
 
-    # 2. Load unrelated fake-doc collections from local EmbeddingStore.
-    need_memory_arms = any(a in ("fake_docs", "zero_mem") for a in args.arms)
+    # 2. Load unrelated fake-doc collections from local EmbeddingStore & encode questions.
+    need_memory_arms = any(a in ("empty_docs", "fake_docs", "zero_mem") for a in args.arms)
+    need_fake_docs = any(a in ("fake_docs", "zero_mem") for a in args.arms)
     fake_docs_map: dict[str, tuple[Any, torch.Tensor]] = {}
     q_embeds_map: dict[str, torch.Tensor] = {}
+    resolved_fake_ds = args.fake_dataset
 
     if need_memory_arms:
-        store = EmbeddingStore(args.fake_dataset, args.fake_split, root=resolve(args.data_dir), encoder=args.encoder)
-        fake_docs_map = sample_fake_doc_collections(rows, store, args.seed, args.max_docs_per_question)
+        data_root = resolve(args.data_dir)
+        cand_dir = data_root / "embeddings" / "qwen3-embedding-4b" / resolved_fake_ds / args.fake_split
+        if not cand_dir.exists():
+            for fallback_ds in ("triviaqa", "factkg", "pv4", "pmv2", "pubmedqa"):
+                if (data_root / "embeddings" / "qwen3-embedding-4b" / fallback_ds / args.fake_split).exists():
+                    print(f"[OmniEval] Dataset '{resolved_fake_ds}' not on disk; falling back to '{fallback_ds}' for EmbeddingStore.")
+                    resolved_fake_ds = fallback_ds
+                    break
+        store = EmbeddingStore(resolved_fake_ds, args.fake_split, root=data_root, encoder=args.encoder)
+        if need_fake_docs:
+            fake_docs_map = sample_fake_doc_collections(rows, store, args.seed, args.max_docs_per_question)
         ref_q_vec = store.question(0) if store.num_questions > 0 else None
 
         # Encode questions BEFORE loading the 35B decoder so encoder + decoder never share VRAM.
@@ -877,11 +933,18 @@ def main() -> None:
                     num_memories=num_memories,
                     device=device,
                 )
-                fake_cid, docs_cpu = fake_docs_map[qid]
-                num_fake_docs = int(docs_cpu.shape[0])
-                doc_embeds = docs_cpu.unsqueeze(0).to(device=device, dtype=torch.bfloat16)
-                doc_pad_mask = torch.zeros((1, num_fake_docs), dtype=torch.bool, device=device)
                 q_embed = q_embeds_map[qid].unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+
+                if arm == "empty_docs":
+                    fake_cid = None
+                    num_fake_docs = 0
+                    doc_embeds = torch.zeros((1, 1, q_embed.shape[-1]), dtype=torch.bfloat16, device=device)
+                    doc_pad_mask = torch.ones((1, 1), dtype=torch.bool, device=device)
+                else:
+                    fake_cid, docs_cpu = fake_docs_map[qid]
+                    num_fake_docs = int(docs_cpu.shape[0])
+                    doc_embeds = docs_cpu.unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+                    doc_pad_mask = torch.zeros((1, num_fake_docs), dtype=torch.bool, device=device)
 
                 inputs_embeds, attention_mask, ple_ids = capture_memorilla_prefill(
                     llm=llm,
@@ -890,6 +953,7 @@ def main() -> None:
                     doc_embeds=doc_embeds,
                     doc_padding_mask=doc_pad_mask,
                     question_embeds=q_embed,
+                    empty_docs=(arm == "empty_docs"),
                 )
 
                 if arm == "zero_mem":
@@ -982,7 +1046,8 @@ def main() -> None:
         "memory_path": str(args.memory_path),
         "decoder": args.decoder,
         "encoder": args.encoder,
-        "fake_dataset": f"{args.fake_dataset}/{args.fake_split}",
+        "fake_dataset": f"{resolved_fake_ds}/{args.fake_split}" if need_fake_docs else None,
+        "arms": list(args.arms),
         "max_samples": len(rows),
         "seed": args.seed,
         "elapsed_s": round(time.monotonic() - t0, 2),
@@ -991,3 +1056,6 @@ def main() -> None:
         json.dump(summary, f, indent=2)
         f.write("\n")
     print(f"[OmniEval] Wrote summary -> {summary_path} (total elapsed: {time.monotonic() - t0:.1f}s)")
+if __name__ == "__main__":
+    main()
+

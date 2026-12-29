@@ -220,7 +220,7 @@
       </div>
 
       <!-- Plain-English Health Banner -->
-      <div id="healthBanner" class="rounded-2xl p-4 bg-gradient-to-r from-slate-900 via-slate-900 to-indigo-950/60 border border-slate-700/70 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div id="healthBanner" class="relative hover:z-50 rounded-2xl p-4 bg-gradient-to-r from-slate-900 via-slate-900 to-indigo-950/60 border border-slate-700/70 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div class="flex items-start sm:items-center gap-3.5">
           <div id="healthIconBox" class="w-11 h-11 rounded-xl bg-slate-800 border border-slate-700 flex items-center justify-center shrink-0">
             <i id="healthIcon" class="fa-solid fa-satellite-dish text-indigo-400 text-xl"></i>
@@ -236,9 +236,15 @@
           </div>
         </div>
         <div class="flex items-center gap-4 shrink-0 border-t sm:border-t-0 pt-3 sm:pt-0 border-slate-800">
-          <div class="text-right">
-            <div class="text-[11px] uppercase tracking-wider text-slate-400" id="bannerValLabel">Validation / Progress</div>
+          <div class="relative group cursor-help text-right" id="bannerValBox">
+            <div class="text-[11px] uppercase tracking-wider text-slate-400 flex items-center justify-end gap-1">
+              <span id="bannerValLabel">Validation / Progress</span>
+              <i class="fa-solid fa-circle-info text-slate-500 text-[10px]"></i>
+            </div>
             <div class="text-lg font-bold font-mono text-slate-300" id="bannerValLoss">—</div>
+            <div class="hidden group-hover:block absolute right-0 top-full pt-2 z-50 w-80 sm:w-96 text-left">
+              <div id="bannerValTooltip" class="rounded-2xl bg-slate-950/95 border border-amber-500/40 shadow-2xl shadow-black/70 p-3.5 text-xs backdrop-blur-md"></div>
+            </div>
           </div>
         </div>
       </div>
@@ -263,13 +269,16 @@
           <div class="text-[11px] text-slate-400 mt-1" id="kpiStepLoss">Last: — | Min: —</div>
         </div>
 
-        <div class="glass-panel rounded-2xl p-4">
+        <div class="glass-panel rounded-2xl p-4 relative group hover:z-50 cursor-help hover:border-amber-500/50 transition-colors" id="kpiValCard">
           <div class="text-xs text-slate-400 flex items-center justify-between">
-            <span>Validation Loss</span>
+            <span class="flex items-center gap-1">Validation Loss <i class="fa-solid fa-circle-info text-slate-500 text-[10px]"></i></span>
             <i class="fa-solid fa-award text-amber-400"></i>
           </div>
           <div class="text-xl font-bold font-mono text-amber-300 mt-1" id="kpiValLoss">—</div>
           <div class="text-[11px] text-slate-400 mt-1" id="kpiValPpl">Not logged yet</div>
+          <div class="hidden group-hover:block absolute left-1/2 -translate-x-1/2 lg:left-0 lg:translate-x-0 top-full pt-2 z-50 w-80 sm:w-[420px]">
+            <div id="valLossTooltip" class="rounded-2xl bg-slate-950/95 border border-amber-500/40 shadow-2xl shadow-black/70 p-3.5 text-xs backdrop-blur-md"></div>
+          </div>
         </div>
 
         <div class="glass-panel rounded-2xl p-4">
@@ -734,6 +743,7 @@
         valLoss: null,
         valStep: null,
         valEpoch: null,
+        valHistory: [],
         lr: null,
         vramAlloc: null,
         vramPeak: null,
@@ -1451,22 +1461,26 @@
           }
         } catch {}
 
-        // 4. Discover ALL version_* folders under logs/ and check latest metrics.csv for val_loss
+        // 4. Discover ALL version_* folders under logs/ and collect every val_loss chronologically
         const logSubdirs = await listHttpSubdirs(`${stageDir}/logs`);
-        const versions = logSubdirs
+        const versionsAsc = logSubdirs
           .filter(d => /^version_\d+$/.test(d))
-          .sort((a, b) => parseInt(b.split("_")[1], 10) - parseInt(a.split("_")[1], 10));
-        if (versions.length > 0) {
-          discoveredFiles.push(`logs\\${versions[0]}\\metrics.csv (${versions.length} versions)`);
-          for (const ver of versions) {
+          .sort((a, b) => parseInt(a.split("_")[1], 10) - parseInt(b.split("_")[1], 10));
+        if (versionsAsc.length > 0) {
+          stage.valHistory = [];
+          stage.valLoss = null;
+          stage.valStep = null;
+          stage.valEpoch = null;
+          const latestVer = versionsAsc[versionsAsc.length - 1];
+          discoveredFiles.push(`logs\\${latestVer}\\metrics.csv (${versionsAsc.length} versions)`);
+          for (const ver of versionsAsc) {
             try {
               const csvResp = await fetch(`${stageDir}/logs/${ver}/metrics.csv?t=${Date.now()}`, { cache: "no-store" });
               if (csvResp.ok) {
                 const csvText = await csvResp.text();
                 if (csvText && csvText.includes("val_loss")) {
-                  if (ingestMetricsCsv(csvText, stageKey, true)) {
+                  if (ingestMetricsCsv(csvText, stageKey, true, ver)) {
                     anyRead = true;
-                    break;
                   }
                 }
               }
@@ -1475,6 +1489,7 @@
         }
 
         card.files = discoveredFiles;
+        reconcileStageEpochWithDisk(stageKey);
         updateStorageCardMeta(stageKey);
       }
 
@@ -1638,7 +1653,7 @@
       const bannerValLoss = document.getElementById("bannerValLoss");
 
       if (!stage.loaded) {
-        banner.className = "rounded-2xl p-4 bg-gradient-to-r from-slate-900 via-slate-900 to-indigo-950/60 border border-slate-700/70 flex flex-col sm:flex-row sm:items-center justify-between gap-4";
+        banner.className = "relative hover:z-50 rounded-2xl p-4 bg-gradient-to-r from-slate-900 via-slate-900 to-indigo-950/60 border border-slate-700/70 flex flex-col sm:flex-row sm:items-center justify-between gap-4";
         iconBox.className = "w-11 h-11 rounded-xl bg-slate-800 border border-slate-700 flex items-center justify-center shrink-0";
         icon.className = "fa-solid fa-satellite-dish text-indigo-400 text-xl";
         statusBadge.className = "text-xs font-bold uppercase tracking-wider text-indigo-300";
@@ -1652,8 +1667,7 @@
         document.getElementById("kpiMicroStep").textContent = `Target: ${stage.totalEpochs} epoch${stage.totalEpochs > 1 ? "s" : ""}`;
         document.getElementById("kpiLoss").textContent = "—";
         document.getElementById("kpiStepLoss").textContent = "Last: — | Min: —";
-        document.getElementById("kpiValLoss").textContent = "—";
-        document.getElementById("kpiValPpl").textContent = "Not logged yet";
+        renderValLossBoxes(stage);
         document.getElementById("kpiLR").textContent = "—";
         document.getElementById("kpiSchedule").textContent = `Configured Peak: ${stage.peakLrLabel}`;
         document.getElementById("kpiVRAM").textContent = "—";
@@ -1680,7 +1694,7 @@
         ? `${Math.min(100, (stage.currentMicroStep / stage.totalMicroSteps) * 100).toFixed(1)}%`
         : "—";
 
-      banner.className = "rounded-2xl p-4 bg-gradient-to-r from-emerald-950/70 via-slate-900 to-indigo-950/60 border border-emerald-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4";
+      banner.className = "relative hover:z-50 rounded-2xl p-4 bg-gradient-to-r from-emerald-950/70 via-slate-900 to-indigo-950/60 border border-emerald-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4";
       iconBox.className = "w-11 h-11 rounded-xl bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center shrink-0";
       icon.className = isComplete ? "fa-solid fa-circle-check text-emerald-400 text-xl" : "fa-solid fa-heart-pulse text-emerald-400 text-xl";
       statusBadge.className = "text-xs font-bold uppercase tracking-wider text-emerald-400";
@@ -1703,7 +1717,8 @@
 
       if (stage.valLoss !== null) {
         const ppl = Math.exp(stage.valLoss).toFixed(2);
-        bannerValLabel.textContent = "Latest Validation";
+        const vCount = (stage.valHistory || []).length;
+        bannerValLabel.textContent = vCount > 1 ? `Latest Validation (${vCount} logged)` : "Latest Validation";
         bannerValLoss.innerHTML = `<span class="text-emerald-400">${stage.valLoss.toFixed(4)}</span> <span class="text-xs font-normal text-slate-400">(${ppl} PPL)</span>`;
       } else {
         bannerValLabel.textContent = isComplete ? "Epoch Checkpoint" : "Epoch Progress";
@@ -1721,14 +1736,7 @@
       document.getElementById("kpiLoss").textContent = stage.emaLoss !== null ? stage.emaLoss.toFixed(4) : "—";
       document.getElementById("kpiStepLoss").textContent = `Last: ${stage.lastStepLoss !== null ? stage.lastStepLoss.toFixed(4) : "—"} | Min: ${stage.minStepLoss !== null ? stage.minStepLoss.toFixed(4) : "—"}`;
 
-      if (stage.valLoss !== null) {
-        const ppl = Math.exp(stage.valLoss).toFixed(2);
-        document.getElementById("kpiValLoss").textContent = stage.valLoss.toFixed(4);
-        document.getElementById("kpiValPpl").textContent = `PPL: ${ppl}${stage.valStep !== null ? ` @ step ${stage.valStep}` : ""}`;
-      } else {
-        document.getElementById("kpiValLoss").textContent = "N/A";
-        document.getElementById("kpiValPpl").textContent = "No val_loss in CSV yet";
-      }
+      renderValLossBoxes(stage);
 
       document.getElementById("kpiLR").textContent = stage.lr || "—";
       document.getElementById("kpiSchedule").textContent = `Configured Peak: ${stage.peakLrLabel}`;
@@ -1778,12 +1786,137 @@
       renderLossChartSVG(stage);
     }
 
+    function buildValLossTooltipHtml() {
+      const stagesWithVals = STAGE_KEYS
+        .map(k => ({ key: k, stage: STAGE_DATA[k], history: STAGE_DATA[k].valHistory || [] }))
+        .filter(item => item.history.length > 0);
+
+      const totalEntries = stagesWithVals.reduce((sum, item) => sum + item.history.length, 0);
+      if (totalEntries === 0) {
+        return `
+          <div class="font-semibold text-amber-300 mb-1">Validation Loss Breakdown</div>
+          <div class="text-slate-400">No <code class="text-indigo-300">val_loss</code> rows logged across any stage yet. Sync your workspace or import a <code class="text-indigo-300">metrics.csv</code>.</div>
+        `;
+      }
+
+      // Put the active stage first if it has validation history, followed by all other stages in curriculum order
+      const ordered = stagesWithVals.slice().sort((a, b) => {
+        if (a.key === activeStageKey && b.key !== activeStageKey) return -1;
+        if (b.key === activeStageKey && a.key !== activeStageKey) return 1;
+        return (a.stage.order || 0) - (b.stage.order || 0);
+      });
+
+      const sectionsHtml = ordered.map(({ key, stage, history }) => {
+        const isActive = key === activeStageKey;
+        const bestVal = Math.min(...history.map(h => h.valLoss));
+        const latestIdx = history.length - 1;
+        const rowsHtml = history.map((h, idx) => {
+          const isBest = h.valLoss === bestVal;
+          const isLatest = idx === latestIdx;
+          const epTag = h.epoch !== null
+            ? `epoch-${String(h.epoch).padStart(2, "0")} (Ep ${h.epoch + 1})`
+            : `Val #${idx + 1}`;
+          const stepTag = h.step !== null ? `st ${h.step}` : "—";
+          const ppl = Math.exp(h.valLoss).toFixed(2);
+          const badges = [
+            isBest ? `<span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[9px] font-bold">BEST</span>` : "",
+            isLatest && history.length > 1 ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[9px]">LATEST</span>` : ""
+          ].filter(Boolean).join(" ");
+
+          return `
+            <tr class="border-t border-slate-800/70 ${isBest ? "bg-emerald-950/25" : ""}">
+              <td class="py-1.5 pr-2 text-slate-200 whitespace-nowrap">${escapeHtml(epTag)}</td>
+              <td class="py-1.5 px-2 text-slate-400 whitespace-nowrap">${escapeHtml(stepTag)}</td>
+              <td class="py-1.5 px-2 font-bold ${isBest ? "text-emerald-300" : "text-amber-300"} whitespace-nowrap">${h.valLoss.toFixed(4)}</td>
+              <td class="py-1.5 px-2 text-slate-300 whitespace-nowrap">${ppl}</td>
+              <td class="py-1.5 pl-1 text-right whitespace-nowrap">${badges}</td>
+            </tr>
+          `;
+        }).join("");
+
+        return `
+          <div class="rounded-xl border ${isActive ? "border-indigo-500/50 bg-indigo-950/25" : "border-slate-800 bg-slate-900/70"} p-2.5 space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <div class="font-semibold text-white flex items-center gap-1.5">
+                <span class="w-1.5 h-1.5 rounded-full ${isActive ? "bg-indigo-400" : "bg-amber-400"}"></span>
+                <span>${escapeHtml(stage.shortName)}</span>
+              </div>
+              <div class="flex items-center gap-1.5">
+                ${isActive ? `<span class="px-1.5 py-0.5 rounded bg-indigo-500/25 text-indigo-200 text-[9px] font-mono">VIEWING</span>` : ""}
+                <span class="text-[10px] font-mono text-slate-400">${history.length} ckpt${history.length > 1 ? "s" : ""}</span>
+              </div>
+            </div>
+            <table class="w-full text-[11px] font-mono border-collapse">
+              <thead>
+                <tr class="text-[10px] text-slate-500 uppercase">
+                  <th class="text-left pb-1 pr-2 font-normal">Epoch</th>
+                  <th class="text-left pb-1 px-2 font-normal">Step</th>
+                  <th class="text-left pb-1 px-2 font-normal">Val Loss</th>
+                  <th class="text-left pb-1 px-2 font-normal">PPL</th>
+                  <th class="text-right pb-1 pl-1 font-normal">Tag</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+        `;
+      }).join("");
+
+      return `
+        <div class="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-800">
+          <span class="font-bold text-amber-300 flex items-center gap-1.5">
+            <i class="fa-solid fa-award"></i> All Validation Losses by Stage
+          </span>
+          <span class="text-[10px] font-mono text-slate-400">${totalEntries} total across ${stagesWithVals.length} stage${stagesWithVals.length > 1 ? "s" : ""}</span>
+        </div>
+        <div class="space-y-2 max-h-80 overflow-y-auto pr-0.5">
+          ${sectionsHtml}
+        </div>
+      `;
+    }
+
+    function renderValLossBoxes(stage) {
+      const history = stage.valHistory || [];
+      const totalAcrossAllStages = STAGE_KEYS.reduce((s, k) => s + (STAGE_DATA[k].valHistory || []).length, 0);
+
+      if (history.length > 0) {
+        const latest = history[history.length - 1];
+        const best = history.reduce((b, cur) => (cur.valLoss < b.valLoss ? cur : b), history[0]);
+        const ppl = Math.exp(latest.valLoss).toFixed(2);
+        document.getElementById("kpiValLoss").textContent = latest.valLoss.toFixed(4);
+        if (history.length > 1) {
+          const bestEpStr = best.epoch !== null ? `ep-${String(best.epoch).padStart(2, "0")}` : `st ${best.step ?? "?"}`;
+          document.getElementById("kpiValPpl").textContent = `Best: ${best.valLoss.toFixed(4)} (${bestEpStr}) • ${history.length} vals`;
+        } else {
+          document.getElementById("kpiValPpl").textContent = `PPL: ${ppl}${latest.step !== null ? ` @ st ${latest.step}` : ""}${totalAcrossAllStages > 1 ? ` • ${totalAcrossAllStages} total` : ""}`;
+        }
+      } else if (stage.valLoss !== null) {
+        const ppl = Math.exp(stage.valLoss).toFixed(2);
+        document.getElementById("kpiValLoss").textContent = stage.valLoss.toFixed(4);
+        document.getElementById("kpiValPpl").textContent = `PPL: ${ppl}${stage.valStep !== null ? ` @ st ${stage.valStep}` : ""}`;
+      } else {
+        document.getElementById("kpiValLoss").textContent = stage.loaded ? "N/A" : "—";
+        document.getElementById("kpiValPpl").textContent = totalAcrossAllStages > 0
+          ? `Hover for ${totalAcrossAllStages} val${totalAcrossAllStages > 1 ? "s" : ""} across stages`
+          : "No val_loss in CSV yet";
+      }
+
+      const tooltipHtml = buildValLossTooltipHtml();
+      const kpiTip = document.getElementById("valLossTooltip");
+      if (kpiTip) kpiTip.innerHTML = tooltipHtml;
+      const bannerTip = document.getElementById("bannerValTooltip");
+      if (bannerTip) bannerTip.innerHTML = tooltipHtml;
+    }
+
     function renderLossChartSVG(stage) {
       const container = document.getElementById("lossChartContainer");
       const recs = (stage.rawRecords || []).filter(r => typeof (r.step_loss ?? r.loss) === "number");
       const buckets = stage.buckets || [];
+      const valPoints = (stage.valHistory && stage.valHistory.length > 0)
+        ? stage.valHistory.slice()
+        : (stage.valLoss !== null ? [{ epoch: stage.valEpoch, step: stage.valStep, valLoss: stage.valLoss, version: null }] : []);
 
-      if (recs.length === 0 && buckets.length === 0) {
+      if (recs.length === 0 && buckets.length === 0 && valPoints.length === 0) {
         container.innerHTML = `
           <div class="text-center space-y-1.5 px-4">
             <i class="fa-solid fa-chart-area text-slate-600 text-2xl"></i>
@@ -1796,8 +1929,8 @@
       const w = 460;
       const h = 220;
       const padL = 44;
-      const padR = 18;
-      const padT = 24;
+      const padR = 20;
+      const padT = 26;
       const padB = 34;
       const plotW = w - padL - padR;
       const plotH = h - padT - padB;
@@ -1805,15 +1938,24 @@
       const stepLosses = recs.map(r => r.step_loss ?? r.loss);
       const allVals = [
         ...stepLosses,
-        ...buckets.flatMap(b => [b.mean, b.min])
+        ...buckets.flatMap(b => [b.mean, b.min]),
+        ...valPoints.map(v => v.valLoss)
       ];
-      if (stage.valLoss !== null) allVals.push(stage.valLoss);
 
       const minY = Math.max(0, Math.min(...allVals) - 0.12);
       const maxY = Math.max(...allVals) + 0.12;
 
-      const minStep = recs.length > 0 ? recs[0].global_step : buckets[0].start;
-      const maxStep = recs.length > 0 ? recs[recs.length - 1].global_step : buckets[buckets.length - 1].end;
+      const stepCandidates = [];
+      if (recs.length > 0) {
+        stepCandidates.push(recs[0].global_step, recs[recs.length - 1].global_step);
+      } else if (buckets.length > 0) {
+        stepCandidates.push(buckets[0].start, buckets[buckets.length - 1].end);
+      }
+      valPoints.forEach(v => {
+        if (typeof v.step === "number") stepCandidates.push(v.step);
+      });
+      const minStep = stepCandidates.length > 0 ? Math.min(...stepCandidates) : 1;
+      const maxStep = stepCandidates.length > 0 ? Math.max(...stepCandidates) : 1;
       const stepSpan = Math.max(1, maxStep - minStep);
 
       const xStep = (stepVal) => padL + (maxStep === minStep ? plotW / 2 : ((stepVal - minStep) / stepSpan) * plotW);
@@ -1857,13 +1999,51 @@
       const meanPts = buckets.map(b => `${bucketMidX(b).toFixed(1)},${yPos(b.mean).toFixed(1)}`).join(" ");
       const minPts = buckets.map(b => `${bucketMidX(b).toFixed(1)},${yPos(b.min).toFixed(1)}`).join(" ");
 
-      let valLine = "";
-      if (stage.valLoss !== null) {
-        const vy = yPos(stage.valLoss);
-        valLine = `
-          <line x1="${padL}" y1="${vy}" x2="${w - padR}" y2="${vy}" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5,4" />
-          <text x="${w - padR - 4}" y="${vy - 5}" text-anchor="end" fill="#fbbf24" font-size="10" font-family="JetBrains Mono">val_loss = ${stage.valLoss.toFixed(4)}</text>
-        `;
+      // Validation loss series plotted at actual (step, valLoss) points across epochs
+      let valSvg = "";
+      if (valPoints.length > 0) {
+        const bestValLoss = Math.min(...valPoints.map(v => v.valLoss));
+        const plottedVals = valPoints.map((v, idx) => {
+          const sx = typeof v.step === "number"
+            ? xStep(v.step)
+            : (valPoints.length === 1 ? xStep(maxStep) : padL + (idx / Math.max(1, valPoints.length - 1)) * plotW);
+          const sy = yPos(v.valLoss);
+          return { ...v, sx, sy, isBest: v.valLoss === bestValLoss, isLatest: idx === valPoints.length - 1 };
+        });
+
+        if (plottedVals.length === 1) {
+          const vp = plottedVals[0];
+          const epStr = vp.epoch !== null ? `Ep ${vp.epoch + 1}` : "Val";
+          const labelAnchor = vp.sx > padL + plotW * 0.65 ? "end" : "start";
+          const labelDx = labelAnchor === "end" ? -7 : 7;
+          valSvg += `
+            <line x1="${padL}" y1="${vp.sy.toFixed(1)}" x2="${w - padR}" y2="${vp.sy.toFixed(1)}" stroke="#fbbf24" stroke-width="1.2" stroke-opacity="0.45" stroke-dasharray="5,4" />
+            <circle cx="${vp.sx.toFixed(1)}" cy="${vp.sy.toFixed(1)}" r="4.8" fill="#fbbf24" stroke="#0f172a" stroke-width="1.8">
+              <title>${escapeHtml(stage.shortName)} • ${epStr}${vp.step !== null ? ` @ Step ${vp.step}` : ""}: val_loss = ${vp.valLoss.toFixed(4)} (PPL ${Math.exp(vp.valLoss).toFixed(2)})</title>
+            </circle>
+            <text x="${(vp.sx + labelDx).toFixed(1)}" y="${(vp.sy - 7).toFixed(1)}" text-anchor="${labelAnchor}" fill="#fbbf24" font-size="9.5" font-family="JetBrains Mono">${epStr} val=${vp.valLoss.toFixed(4)}</text>
+          `;
+        } else {
+          const valPolyPts = plottedVals.map(vp => `${vp.sx.toFixed(1)},${vp.sy.toFixed(1)}`).join(" ");
+          valSvg += `<polyline fill="none" stroke="#fbbf24" stroke-width="2" stroke-dasharray="5,3" points="${valPolyPts}" />`;
+          plottedVals.forEach((vp, idx) => {
+            const epStr = vp.epoch !== null ? `epoch-${String(vp.epoch).padStart(2, "0")} (Ep ${vp.epoch + 1})` : `Val #${idx + 1}`;
+            const ringColor = vp.isBest ? "#34d399" : "#0f172a";
+            const radius = vp.isBest ? 5.2 : 4.2;
+            const tip = `${stage.shortName} • ${epStr}${vp.step !== null ? ` @ Step ${vp.step}` : ""}: val_loss = ${vp.valLoss.toFixed(4)} (PPL ${Math.exp(vp.valLoss).toFixed(2)})${vp.isBest ? " [BEST]" : ""}`;
+            valSvg += `
+              <circle cx="${vp.sx.toFixed(1)}" cy="${vp.sy.toFixed(1)}" r="${radius}" fill="#fbbf24" stroke="${ringColor}" stroke-width="${vp.isBest ? 2 : 1.5}">
+                <title>${escapeHtml(tip)}</title>
+              </circle>
+            `;
+            // Place compact value labels without crowding: label every point if <= 5 points
+            if (plottedVals.length <= 5) {
+              const anchor = vp.sx > padL + plotW * 0.85 ? "end" : (vp.sx < padL + plotW * 0.12 ? "start" : "middle");
+              const dy = idx % 2 === 0 ? -8 : 13;
+              valSvg += `<text x="${vp.sx.toFixed(1)}" y="${(vp.sy + dy).toFixed(1)}" text-anchor="${anchor}" fill="${vp.isBest ? "#34d399" : "#fbbf24"}" font-size="8.5" font-family="JetBrains Mono">${vp.valLoss.toFixed(3)}</text>`;
+            }
+          });
+        }
       }
 
       let dotsHtml = "";
@@ -1895,20 +2075,22 @@
           ${gridLines}
           ${rawPolyline}
           ${emaPolyline}
-          ${valLine}
           ${buckets.length > 1 ? `<polyline fill="none" stroke="#34d399" stroke-width="1.8" stroke-opacity="0.7" points="${minPts}" />` : ""}
           ${buckets.length > 1 ? `<polyline fill="none" stroke="#818cf8" stroke-width="2.4" points="${meanPts}" />` : ""}
           ${dotsHtml}
+          ${valSvg}
           ${xTicks}
-          <g transform="translate(${padL + 4}, ${padT - 12})">
+          <g transform="translate(${padL + 2}, ${padT - 13})">
             <rect x="0" y="0" width="8" height="8" rx="2" fill="#818cf8" />
-            <text x="12" y="8" fill="#cbd5e1" font-size="9.5">Bucket Mean</text>
-            <rect x="86" y="0" width="8" height="8" rx="2" fill="#34d399" />
-            <text x="98" y="8" fill="#cbd5e1" font-size="9.5">Bucket Min</text>
-            <rect x="164" y="0" width="8" height="8" rx="2" fill="#38bdf8" />
-            <text x="176" y="8" fill="#cbd5e1" font-size="9.5">EMA</text>
-            <rect x="208" y="0" width="8" height="8" rx="2" fill="#64748b" />
-            <text x="220" y="8" fill="#94a3b8" font-size="9.5">Raw Step</text>
+            <text x="11" y="7.5" fill="#cbd5e1" font-size="9">Mean</text>
+            <rect x="46" y="0" width="8" height="8" rx="2" fill="#34d399" />
+            <text x="57" y="7.5" fill="#cbd5e1" font-size="9">Min</text>
+            <rect x="86" y="0" width="8" height="8" rx="2" fill="#38bdf8" />
+            <text x="97" y="7.5" fill="#cbd5e1" font-size="9">EMA</text>
+            <rect x="128" y="0" width="8" height="8" rx="2" fill="#64748b" />
+            <text x="139" y="7.5" fill="#94a3b8" font-size="9">Raw</text>
+            <rect x="170" y="0" width="8" height="8" rx="2" fill="#fbbf24" />
+            <text x="181" y="7.5" fill="#fde68a" font-size="9">Val Loss</text>
           </g>
         </svg>
       `;
@@ -1986,7 +2168,22 @@
 
     function parseConsoleLogInput() {
       const raw = document.getElementById("rawLogInput").value || "";
-      const lines = raw.split(/\r?\n/).filter(l => l.trim().length > 0);
+      const rawLines = raw.split(/\r?\n/).filter(l => l.trim().length > 0);
+      // Re-join terminal-wrapped continuation lines (e.g. "| ProjStd: ..." or "SaveIn: 9st")
+      const lines = [];
+      rawLines.forEach(l => {
+        const trimmed = l.trim();
+        if (
+          lines.length > 0 &&
+          /^\[(?:Qwen4|Gemma4)(?:Metrics|Heartbeat)\]/.test(lines[lines.length - 1]) &&
+          (/^\|\s*(?:Loss|LR|GradNorm|ProjStd|Elapsed|EpETA|StageETA|VRAM|Dev|SaveIn|RunLoss)/i.test(trimmed) ||
+            /^(?:ProjStd|Elapsed|EpETA|StageETA|VRAM|SaveIn):\s*/i.test(trimmed))
+        ) {
+          lines[lines.length - 1] = `${lines[lines.length - 1].trimEnd()} ${trimmed}`;
+        } else {
+          lines.push(l);
+        }
+      });
       const feed = document.getElementById("parsedLogFeed");
       feed.innerHTML = "";
 
@@ -2559,7 +2756,7 @@ python train.py --config ${filename} \`
               discoveredFiles.push(`resume_latest\\trainer_state.pt (${formatBytes(stF.size)})`);
             } catch {}
 
-            // Scan ALL logs/version_N/metrics.csv (newest first)
+            // Scan ALL logs/version_N/metrics.csv chronologically (oldest -> newest) to collect every val_loss
             try {
               const logsDir = await sDir.getDirectoryHandle("logs");
               const verDirs = [];
@@ -2568,17 +2765,21 @@ python train.py --config ${filename} \`
                   verDirs.push({ name: vName, num: parseInt(vName.split("_")[1], 10), handle: vHandle });
                 }
               }
-              verDirs.sort((a, b) => b.num - a.num);
+              verDirs.sort((a, b) => a.num - b.num);
               if (verDirs.length > 0) {
-                discoveredFiles.push(`logs\\${verDirs[0].name}\\metrics.csv (${verDirs.length} versions)`);
+                stage.valHistory = [];
+                stage.valLoss = null;
+                stage.valStep = null;
+                stage.valEpoch = null;
+                const latestVer = verDirs[verDirs.length - 1];
+                discoveredFiles.push(`logs\\${latestVer.name}\\metrics.csv (${verDirs.length} versions)`);
                 for (const vd of verDirs) {
                   try {
                     const csvH = await vd.handle.getFileHandle("metrics.csv");
                     const csvF = await csvH.getFile();
                     const csvText = await csvF.text();
-                    if (csvText.includes("val_loss") && ingestMetricsCsv(csvText, stageKey, true)) {
+                    if (csvText.includes("val_loss") && ingestMetricsCsv(csvText, stageKey, true, vd.name)) {
                       anyRead = true;
-                      break;
                     }
                   } catch {}
                 }
@@ -2586,6 +2787,7 @@ python train.py --config ${filename} \`
             } catch {}
 
             card.files = discoveredFiles.sort();
+            reconcileStageEpochWithDisk(stageKey);
             updateStorageCardMeta(stageKey);
           } catch {
             card.files = [];
@@ -2677,6 +2879,7 @@ python train.py --config ${filename} \`
       let runningEma = null;
       let globalMin = Infinity;
       let emaStepTime = null;
+      let inferredEpoch = 0;
       const microDeltas = [];
 
       sortedRecords.forEach((r, idx) => {
@@ -2689,18 +2892,26 @@ python train.py --config ${filename} \`
         if (typeof r.step_time_s === "number" && r.step_time_s > 0 && r.step_time_s < 10000) {
           emaStepTime = emaStepTime === null ? r.step_time_s : (0.2 * r.step_time_s + 0.8 * emaStepTime);
         }
-        if (idx > 0) {
+        if (idx === 0) {
+          inferredEpoch = typeof r.epoch === "number" ? r.epoch : 0;
+        } else {
           const prev = sortedRecords[idx - 1];
-          if (
-            prev.epoch === r.epoch &&
+          const curM = r.micro_step ?? r.committed_micro_step;
+          const prevM = prev.micro_step ?? prev.committed_micro_step;
+          const epochInc = typeof r.epoch === "number" && typeof prev.epoch === "number" && r.epoch > prev.epoch;
+          const microWrapped = typeof curM === "number" && typeof prevM === "number" && curM < prevM;
+          if (epochInc || microWrapped) {
+            inferredEpoch += epochInc ? Math.max(1, r.epoch - prev.epoch) : 1;
+          } else if (
             r.global_step === prev.global_step + 1 &&
-            typeof r.micro_step === "number" &&
-            typeof prev.micro_step === "number" &&
-            r.micro_step > prev.micro_step
+            typeof curM === "number" &&
+            typeof prevM === "number" &&
+            curM > prevM
           ) {
-            microDeltas.push(r.micro_step - prev.micro_step);
+            microDeltas.push(curM - prevM);
           }
         }
+        r._true_epoch = Math.max(typeof r.epoch === "number" ? r.epoch : 0, inferredEpoch);
       });
 
       const stage = STAGE_DATA[stageKey];
@@ -2721,12 +2932,16 @@ python train.py --config ${filename} \`
 
       stage.currentStep = latestRec.global_step;
       stage.currentMicroStep = latestRec.micro_step ?? latestRec.committed_micro_step ?? null;
+      const trueZeroEpoch = Math.max(latestRec._true_epoch ?? 0, stage.completedEpochs.length);
+      const isAllEpochsDone = stage.hasEpochCheckpoint && stage.completedEpochs.length >= stage.totalEpochs;
+      stage.currentEpoch = isAllEpochsDone
+        ? stage.totalEpochs
+        : Math.min(stage.totalEpochs, trueZeroEpoch + 1);
+
       if (typeof latestRec.total_micro_steps === "number" && latestRec.total_micro_steps > 0) {
         stage.totalMicroSteps = latestRec.total_micro_steps;
         stage.stepsPerEpoch = Math.floor(latestRec.total_micro_steps / Math.max(1, inferredGA));
-        stage.totalSteps = stage.stepsPerEpoch * stage.totalEpochs;
       }
-      stage.currentEpoch = (typeof latestRec.epoch === "number" ? latestRec.epoch : 0) + 1;
 
       const latestLoss = latestRec.step_loss ?? latestRec.loss;
       stage.lastStepLoss = typeof latestLoss === "number" ? latestLoss : null;
@@ -2748,25 +2963,55 @@ python train.py --config ${filename} \`
         stage.lastModifiedMs = fileModifiedMs;
       }
 
-      // Compute dynamic Epoch ETA & Stage ETA from real micro_step progress and EMA step duration
-      const stepSec = emaStepTime ?? stage.speedSecPerStep;
-      if (typeof latestRec.eta_epoch_s === "number") {
-        stage.etaEpoch = formatDurationSec(latestRec.eta_epoch_s);
-      } else if (stepSec && stage.totalMicroSteps && stage.currentMicroStep !== null) {
-        const remMicroEpoch = Math.max(0, stage.totalMicroSteps - stage.currentMicroStep);
-        const remStepsEpoch = remMicroEpoch / Math.max(1, inferredGA);
-        stage.etaEpoch = formatDurationSec(remStepsEpoch * stepSec);
-        const remEpochsAfter = Math.max(0, stage.totalEpochs - stage.currentEpoch);
-        const remStepsStage = remStepsEpoch + (remEpochsAfter * stage.totalMicroSteps) / Math.max(1, inferredGA);
-        stage.etaStage = formatDurationSec(remStepsStage * stepSec);
-      } else {
-        stage.etaEpoch = null;
-        stage.etaStage = null;
-      }
-
+      recomputeStageStepTotalsAndEta(stageKey, latestRec);
       recomputeStageBuckets(stageKey);
       synthesizeLiveLogFromRecords(stageKey);
       return true;
+    }
+
+    function recomputeStageStepTotalsAndEta(stageKey, latestRecOverride = null) {
+      const stage = STAGE_DATA[stageKey];
+      if (!stage || !stage.loaded || stage.rawRecords.length === 0) return;
+      const latestRec = latestRecOverride || stage.rawRecords[stage.rawRecords.length - 1];
+      const inferredGA = stage.inferredGradAccum || stage.defaultGradAccum || 16;
+      const isAllEpochsDone = stage.hasEpochCheckpoint && stage.completedEpochs.length >= stage.totalEpochs;
+
+      if (stage.totalMicroSteps && stage.currentMicroStep !== null) {
+        const remMicroEpoch = isAllEpochsDone ? 0 : Math.max(0, stage.totalMicroSteps - stage.currentMicroStep);
+        const remStepsEpoch = remMicroEpoch / Math.max(1, inferredGA);
+        const remEpochsAfter = isAllEpochsDone ? 0 : Math.max(0, stage.totalEpochs - stage.currentEpoch);
+        const remStepsAfter = (remEpochsAfter * stage.totalMicroSteps) / Math.max(1, inferredGA);
+        // Reconstruct true projected total steps from currentStep + remaining work (handles mid-run resumed/shortened epochs accurately)
+        stage.totalSteps = isAllEpochsDone
+          ? stage.currentStep
+          : Math.max(stage.currentStep, Math.round(stage.currentStep + remStepsEpoch + remStepsAfter));
+
+        const stepSec = stage.emaStepTimeS ?? stage.speedSecPerStep;
+        if (typeof latestRec.eta_epoch_s === "number") {
+          stage.etaEpoch = formatDurationSec(latestRec.eta_epoch_s);
+        } else if (stepSec) {
+          stage.etaEpoch = formatDurationSec(remStepsEpoch * stepSec);
+          stage.etaStage = formatDurationSec((remStepsEpoch + remStepsAfter) * stepSec);
+        }
+      } else if (stage.stepsPerEpoch) {
+        stage.totalSteps = stage.stepsPerEpoch * stage.totalEpochs;
+      }
+    }
+
+    function reconcileStageEpochWithDisk(stageKey) {
+      const stage = STAGE_DATA[stageKey];
+      if (!stage || !stage.loaded || stage.rawRecords.length === 0) return;
+      const latestRec = stage.rawRecords[stage.rawRecords.length - 1];
+      const isAllEpochsDone = stage.hasEpochCheckpoint && stage.completedEpochs.length >= stage.totalEpochs;
+      const minZeroEpoch = Math.max(latestRec._true_epoch ?? 0, stage.completedEpochs.length);
+      const correctedEpoch = isAllEpochsDone
+        ? stage.totalEpochs
+        : Math.min(stage.totalEpochs, minZeroEpoch + 1);
+      if (correctedEpoch !== stage.currentEpoch || isAllEpochsDone) {
+        stage.currentEpoch = correctedEpoch;
+        recomputeStageStepTotalsAndEta(stageKey, latestRec);
+        synthesizeLiveLogFromRecords(stageKey);
+      }
     }
 
     function recomputeStageBuckets(stageKey) {
@@ -2828,7 +3073,7 @@ python train.py --config ${filename} \`
 
       let prevEp = null;
       tailRecs.forEach(r => {
-        const epNum = (typeof r.epoch === "number" ? r.epoch : 0) + 1;
+        const epNum = Math.min(totalEp, (typeof r._true_epoch === "number" ? r._true_epoch : (typeof r.epoch === "number" ? r.epoch : 0)) + 1);
         if (prevEp !== null && epNum > prevEp) {
           synthLines.push(`Saved memory module to ${stage.dir}\\epoch-${String(prevEp - 1).padStart(2, "0")}`);
         }
@@ -2872,7 +3117,7 @@ python train.py --config ${filename} \`
       LIVE_STREAM_LOGS[stageKey] = synthLines.join("\n");
     }
 
-    function ingestMetricsCsv(csvText, stageKey, silent = false) {
+    function ingestMetricsCsv(csvText, stageKey, silent = false, versionLabel = null) {
       const lines = csvText.trim().split(/\r?\n/);
       if (lines.length < 2) return false;
       const headers = lines[0].split(",").map(h => h.trim());
@@ -2881,21 +3126,54 @@ python train.py --config ${filename} \`
       const epochIdx = headers.indexOf("epoch");
       if (valIdx === -1) return false;
 
-      for (let i = lines.length - 1; i >= 1; i--) {
+      const stage = STAGE_DATA[stageKey];
+      const existing = Array.isArray(stage.valHistory) ? stage.valHistory.slice() : [];
+      const byKey = new Map();
+      existing.forEach(item => {
+        const k = item.epoch !== null ? `ep:${item.epoch}` : `st:${item.step ?? item.valLoss}`;
+        byKey.set(k, item);
+      });
+
+      let foundAny = false;
+      for (let i = 1; i < lines.length; i++) {
         const cols = lines[i].split(",");
-        const val = parseFloat(cols[valIdx]);
-        if (!isNaN(val)) {
-          STAGE_DATA[stageKey].valLoss = val;
-          STAGE_DATA[stageKey].valStep = stepIdx !== -1 && cols[stepIdx] ? parseInt(cols[stepIdx], 10) : null;
-          STAGE_DATA[stageKey].valEpoch = epochIdx !== -1 && cols[epochIdx] ? parseInt(cols[epochIdx], 10) : null;
-          if (!silent) {
-            renderDashboard();
-            showToast(`Updated ${STAGE_DATA[stageKey].shortName} val_loss = ${val.toFixed(6)} from metrics.csv!`, "success");
-          }
-          return true;
-        }
+        if (cols.length <= valIdx) continue;
+        const rawVal = (cols[valIdx] || "").trim();
+        if (!rawVal) continue;
+        const val = parseFloat(rawVal);
+        if (isNaN(val)) continue;
+        const stepVal = (stepIdx !== -1 && cols[stepIdx] && cols[stepIdx].trim() !== "") ? parseInt(cols[stepIdx], 10) : null;
+        const epochVal = (epochIdx !== -1 && cols[epochIdx] && cols[epochIdx].trim() !== "") ? parseInt(cols[epochIdx], 10) : null;
+        const recKey = epochVal !== null ? `ep:${epochVal}` : `st:${stepVal ?? i}`;
+        byKey.set(recKey, {
+          epoch: Number.isFinite(epochVal) ? epochVal : null,
+          step: Number.isFinite(stepVal) ? stepVal : null,
+          valLoss: val,
+          version: versionLabel
+        });
+        foundAny = true;
       }
-      return false;
+
+      if (!foundAny) return false;
+
+      const merged = Array.from(byKey.values()).sort((a, b) => {
+        const sa = a.step !== null ? a.step : (a.epoch !== null ? a.epoch * 1e6 : 1e9);
+        const sb = b.step !== null ? b.step : (b.epoch !== null ? b.epoch * 1e6 : 1e9);
+        if (sa !== sb) return sa - sb;
+        return (a.epoch ?? 0) - (b.epoch ?? 0);
+      });
+
+      stage.valHistory = merged;
+      const latest = merged[merged.length - 1];
+      stage.valLoss = latest.valLoss;
+      stage.valStep = latest.step;
+      stage.valEpoch = latest.epoch;
+
+      if (!silent) {
+        renderDashboard();
+        showToast(`Loaded ${merged.length} val_loss point(s) for ${stage.shortName} (latest: ${latest.valLoss.toFixed(4)})!`, "success");
+      }
+      return true;
     }
 
     // -------------------------------------------------------------------------

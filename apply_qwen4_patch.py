@@ -1,4 +1,4 @@
-﻿import argparse
+import argparse
 import dataclasses
 import gc
 import glob
@@ -767,11 +767,13 @@ class CheckpointResumeManager:
             log_every_steps if log_every_steps is not None else os.environ.get("MEMORILLA_LOG_EVERY_STEPS", "1")
         )
         self.log_every_micro_steps = int(
-            log_every_micro_steps if log_every_micro_steps is not None else os.environ.get("MEMORILLA_LOG_EVERY_MICRO_STEPS", "16")
+            log_every_micro_steps if log_every_micro_steps is not None else os.environ.get("MEMORILLA_LOG_EVERY_MICRO_STEPS", "8")
         )
         self.model: nn.Module | None = None
         self.optimizer: torch.optim.Optimizer | None = None
         self.scheduler = None
+        self._trainer = None
+        self._needs_lightning_ckpt_sync: bool = False
 
         self.current_epoch: int = 0
         self._epoch_cursor: int = 0
@@ -915,7 +917,28 @@ class CheckpointResumeManager:
             self._step_loss_sum += val
             self._step_loss_count += 1
 
+    def sync_from_trainer(self, trainer) -> None:
+        self._trainer = trainer
+        tr_epoch = getattr(trainer, "current_epoch", None)
+        if isinstance(tr_epoch, int) and tr_epoch >= 0:
+            self.current_epoch = tr_epoch
+            if self._epoch_cursor < tr_epoch:
+                self._epoch_cursor = tr_epoch
+        tr_max_ep = getattr(trainer, "max_epochs", None)
+        if isinstance(tr_max_ep, int) and tr_max_ep > 0:
+            self.total_epochs = tr_max_ep
+        tr_step = getattr(trainer, "global_step", None)
+        if isinstance(tr_step, int) and tr_step > self.global_step:
+            self.global_step = tr_step
+
     def log_step_metrics(self, step_dt: float) -> None:
+        if self._trainer is not None:
+            tr_epoch = getattr(self._trainer, "current_epoch", None)
+            if isinstance(tr_epoch, int) and tr_epoch >= 0:
+                self.current_epoch = tr_epoch
+            tr_max_ep = getattr(self._trainer, "max_epochs", None)
+            if isinstance(tr_max_ep, int) and tr_max_ep > 0:
+                self.total_epochs = tr_max_ep
         now = time.monotonic()
         elapsed_s = now - self.run_start_time
         rate_steps_per_s = 1.0 / max(1e-6, self.ema_step_duration_s or step_dt)
@@ -1031,6 +1054,7 @@ class CheckpointResumeManager:
         time_trigger = self.save_every_seconds > 0 and ((now - self.last_save_time) >= self.save_every_seconds)
         if step_trigger or time_trigger:
             self.save_checkpoint(reason=f"step_{self.global_step}")
+            self._needs_lightning_ckpt_sync = True
 
     def save_checkpoint(self, reason: str = "manual") -> str | None:
         if self.model is None or not self.output_dir:
@@ -1078,14 +1102,22 @@ class CheckpointResumeManager:
         return os.path.join(resume_dir, "trainer_state.pt")
 
     def iterate_dataloader(self, raw_iterable):
-        if self._epoch_cursor < self.resume_epoch:
-            self._epoch_cursor = self.resume_epoch
-        epoch_idx = self._epoch_cursor
+        if self._trainer is not None:
+            self.sync_from_trainer(self._trainer)
+            epoch_idx = self.current_epoch
+        else:
+            if self._epoch_cursor < self.resume_epoch:
+                self._epoch_cursor = self.resume_epoch
+            epoch_idx = self._epoch_cursor
+
         self._ensure_model_restored_before_loop()
         self.current_epoch = epoch_idx
         self.epoch_start_time = time.monotonic()
         self.last_step_time = time.monotonic()
-        start_micro = self.resume_micro_step if epoch_idx == self.resume_epoch else 0
+
+        # Consume resume_micro_step once so subsequent epochs never re-skip even if Lightning closes the generator at N/N
+        start_micro = self.resume_micro_step if (self._trainer is not None or epoch_idx == self.resume_epoch) else 0
+        self.resume_micro_step = 0
         self.current_micro_step = start_micro
         self.committed_micro_step = start_micro
 
@@ -1103,28 +1135,46 @@ class CheckpointResumeManager:
             else:
                 raw_iter = itertools.islice(raw_iter, start_micro, None)
 
-        for batch in raw_iter:
-            self.current_micro_step += 1
-            if (
-                self.log_every_micro_steps > 0
-                and self.current_micro_step % self.log_every_micro_steps == 0
-                and self.current_micro_step != self.committed_micro_step
-            ):
-                bar = render_progress_bar(self.current_micro_step, self.total_micro_steps_in_epoch, width=10)
-                run_loss_str = f" | RunLoss: {self._step_loss_sum / self._step_loss_count:.4f}" if self._step_loss_count > 0 else ""
-                print(
-                    f"[Qwen4Heartbeat] Ep {self.current_epoch + 1:02d} {bar} | "
-                    f"mstep {self.current_micro_step}/{self.total_micro_steps_in_epoch or '?'} "
-                    f"(step={self.global_step}){run_loss_str} | Elapsed: {format_duration(time.monotonic() - self.run_start_time)}"
+        completed_naturally = False
+        try:
+            for batch in raw_iter:
+                if self._trainer is not None:
+                    tr_ep = getattr(self._trainer, "current_epoch", None)
+                    if isinstance(tr_ep, int) and tr_ep >= 0:
+                        self.current_epoch = tr_ep
+                self.current_micro_step += 1
+                is_commit_boundary = self.grad_accum > 1 and (
+                    (self.current_micro_step - start_micro) % self.grad_accum == 0
+                    or (self.total_micro_steps_in_epoch > 0 and self.current_micro_step == self.total_micro_steps_in_epoch)
                 )
-            yield batch
-
-        self._epoch_cursor += 1
-        self.current_epoch = self._epoch_cursor
-        self.current_micro_step = 0
-        self.committed_micro_step = 0
-        self.resume_micro_step = 0
-        self.save_checkpoint(reason=f"epoch_{epoch_idx:02d}_complete")
+                if (
+                    self.log_every_micro_steps > 0
+                    and self.current_micro_step % self.log_every_micro_steps == 0
+                    and not is_commit_boundary
+                    and self.current_micro_step != self.committed_micro_step
+                ):
+                    ep_label = (
+                        f"Ep {self.current_epoch + 1:02d}/{self.total_epochs:02d}"
+                        if self.total_epochs > 0
+                        else f"Ep {self.current_epoch + 1:02d}"
+                    )
+                    bar = render_progress_bar(self.current_micro_step, self.total_micro_steps_in_epoch, width=12)
+                    run_loss_str = f" | RunLoss: {self._step_loss_sum / self._step_loss_count:.4f}" if self._step_loss_count > 0 else ""
+                    print(
+                        f"[Qwen4Heartbeat] {ep_label} {bar} | "
+                        f"mstep {self.current_micro_step}/{self.total_micro_steps_in_epoch or '?'} "
+                        f"(step={self.global_step}){run_loss_str} | Elapsed: {format_duration(time.monotonic() - self.run_start_time)}"
+                    )
+                yield batch
+            completed_naturally = True
+        finally:
+            self._epoch_cursor = max(self._epoch_cursor, epoch_idx + 1)
+            self.resume_micro_step = 0
+            if completed_naturally and self._trainer is None:
+                self.current_epoch = self._epoch_cursor
+                self.current_micro_step = 0
+                self.committed_micro_step = 0
+                self.save_checkpoint(reason=f"epoch_{epoch_idx:02d}_complete")
 
     def install_signal_handlers(self) -> None:
         if self._signals_installed:
@@ -1321,24 +1371,60 @@ def install_runtime_monkeypatch() -> None:
 
             class _Qwen4LightningSyncCallback(pl.Callback):
                 def on_train_start(self, trainer, pl_module):
-                    if RESUME_MANAGER.pending_state and "memory_state_dict" in RESUME_MANAGER.pending_state:
+                    RESUME_MANAGER.sync_from_trainer(trainer)
+                    ckpt_step = int(getattr(trainer, "global_step", 0) or 0)
+                    pending_step = int((RESUME_MANAGER.pending_state or {}).get("global_step", 0) or 0)
+
+                    # Align mid-epoch fast-forward offset with Lightning's restored batch_progress when resuming last.ckpt
+                    if getattr(trainer, "ckpt_path", None):
+                        try:
+                            pl_completed = int(trainer.fit_loop.epoch_loop.batch_progress.current.completed)
+                        except Exception:
+                            pl_completed = 0
+                        RESUME_MANAGER.resume_epoch = RESUME_MANAGER.current_epoch
+                        RESUME_MANAGER.resume_micro_step = pl_completed
+                        RESUME_MANAGER.current_micro_step = pl_completed
+                        RESUME_MANAGER.committed_micro_step = pl_completed
+
+                    if (
+                        RESUME_MANAGER.pending_state
+                        and "memory_state_dict" in RESUME_MANAGER.pending_state
+                        and pending_step >= ckpt_step
+                    ):
                         pl_module.memory.load_state_dict(dict(RESUME_MANAGER.pending_state["memory_state_dict"]), strict=False)
-                        print(f"[Qwen4Resume] Confirmed resumed weights at step={RESUME_MANAGER.global_step}")
+                        print(
+                            f"[Qwen4Resume] Confirmed resumed weights at "
+                            f"epoch={RESUME_MANAGER.current_epoch}, step={RESUME_MANAGER.global_step}, "
+                            f"mstep={RESUME_MANAGER.resume_micro_step}"
+                        )
+
+                def on_train_epoch_start(self, trainer, pl_module):
+                    RESUME_MANAGER.sync_from_trainer(trainer)
 
                 def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
                     if (
-                        RESUME_MANAGER.save_every_steps > 0
+                        RESUME_MANAGER._needs_lightning_ckpt_sync
                         and RESUME_MANAGER.global_step > 0
                         and RESUME_MANAGER.current_micro_step == RESUME_MANAGER.committed_micro_step
-                        and (RESUME_MANAGER.global_step % RESUME_MANAGER.save_every_steps == 0)
                         and RESUME_MANAGER.output_dir
                     ):
+                        RESUME_MANAGER._needs_lightning_ckpt_sync = False
                         ckpt = os.path.join(RESUME_MANAGER.output_dir, "last.ckpt")
                         trainer.save_checkpoint(ckpt + ".tmp")
                         os.replace(ckpt + ".tmp", ckpt)
 
+                def on_train_epoch_end(self, trainer, pl_module):
+                    fin_ep = int(getattr(trainer, "current_epoch", RESUME_MANAGER.current_epoch) or 0)
+                    RESUME_MANAGER.current_epoch = fin_ep + 1
+                    RESUME_MANAGER._epoch_cursor = max(RESUME_MANAGER._epoch_cursor, fin_ep + 1)
+                    RESUME_MANAGER.current_micro_step = 0
+                    RESUME_MANAGER.committed_micro_step = 0
+                    RESUME_MANAGER.resume_micro_step = 0
+                    RESUME_MANAGER._needs_lightning_ckpt_sync = False
+                    RESUME_MANAGER.save_checkpoint(reason=f"epoch_{fin_ep:02d}_complete")
+
                 def on_exception(self, trainer, pl_module, exception):
-                    if RESUME_MANAGER.output_dir and RESUME_MANAGER.global_step > 0 and RESUME_MANAGER.current_micro_step > RESUME_MANAGER.resume_micro_step:
+                    if RESUME_MANAGER.output_dir and RESUME_MANAGER.global_step > 0 and RESUME_MANAGER.current_micro_step > 0:
                         ckpt = os.path.join(RESUME_MANAGER.output_dir, "last.ckpt")
                         try:
                             trainer.save_checkpoint(ckpt + ".tmp")

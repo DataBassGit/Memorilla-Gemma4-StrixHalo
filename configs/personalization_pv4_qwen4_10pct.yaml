@@ -6,7 +6,7 @@ encoder: "Qwen/Qwen3-Embedding-4B"
 attn_implementation: "sdpa"
 
 # Continue from completed Stage 3 checkpoint (or override via --init_memory with best Stage 3 epoch on pv4 val)
-init_memory: "runs/qwen4_stage3/epoch-04/memory.pt"
+init_memory: "runs/qwen4_stage3/epoch-01/memory.pt"
 data_repo: "./data_subsampled"
 datasets:
   - "pv4"
