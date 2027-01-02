@@ -229,6 +229,7 @@
             <div class="flex items-center gap-2 flex-wrap">
               <span class="text-xs font-bold uppercase tracking-wider text-indigo-300" id="healthStatusBadge">Awaiting Live Telemetry</span>
               <span class="text-xs text-slate-400" id="healthStepLabel">• No metrics loaded for this stage yet</span>
+              <span id="healthDateRange" class="hidden px-2 py-0.5 rounded-full bg-slate-900/90 border border-slate-700/80 text-[11px] font-mono text-slate-300 items-center gap-1.5"></span>
             </div>
             <p class="text-sm text-slate-300 mt-0.5" id="healthSummaryText">
               Click <strong>Link Local Workspace</strong> (select <code class="text-indigo-300">C:\AI\MemoryLLM</code>), click <strong>Watch JSONL</strong>, <strong>Import</strong> a <code class="text-indigo-300">metrics_history.jsonl</code>, or serve this folder with <code class="text-emerald-300">python -m http.server 8765</code> to stream live Qwen4 metrics from <code class="text-indigo-300">runs/qwen4_stage*/</code>.
@@ -349,7 +350,10 @@
                 <h2 class="text-sm font-bold text-white">Loss Descent &amp; Step Trajectory</h2>
                 <p class="text-xs text-slate-400">Per-Step Loss, Bucket Mean, Bucket Min &amp; Optional Val Loss</p>
               </div>
-              <span class="px-2 py-0.5 text-[11px] font-mono rounded bg-slate-800 text-slate-300" id="chartStageLabel">runs/qwen4_stage2</span>
+              <div class="text-right">
+                <span class="px-2 py-0.5 text-[11px] font-mono rounded bg-slate-800 text-slate-300" id="chartStageLabel">runs/qwen4_stage3</span>
+                <div class="text-[10px] font-mono text-slate-400 mt-1" id="chartDateRange"></div>
+              </div>
             </div>
             <div id="lossChartContainer" class="w-full h-64 bg-slate-950/70 rounded-xl border border-slate-800/80 p-3 flex items-center justify-center">
               <!-- Dynamic SVG rendered by JS -->
@@ -384,6 +388,7 @@
               <thead class="sticky top-0 bg-slate-900/95 backdrop-blur">
                 <tr class="border-b border-slate-800 text-slate-400 uppercase tracking-wider text-[11px]">
                   <th class="py-2.5 px-3">Step Bucket</th>
+                  <th class="py-2.5 px-3">Date</th>
                   <th class="py-2.5 px-3">Steps (n)</th>
                   <th class="py-2.5 px-3">Mean Loss</th>
                   <th class="py-2.5 px-3">Bucket Δ</th>
@@ -726,6 +731,7 @@
         loaded: false,
         hasEpochCheckpoint: false,
         completedEpochs: [],
+        firstTimestampMs: null,
         lastModifiedMs: null,
         rawRecords: [],
         totalLinesInFile: 0,
@@ -751,6 +757,7 @@
         speedSecPerStep: null,
         emaStepTimeS: null,
         etaEpoch: null,
+        etaEpochSeconds: null,
         etaStage: null,
         projStd: null,
         gradNorm: null,
@@ -1062,7 +1069,83 @@
       if (diffSec < 60) return `${diffSec}s ago`;
       if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
       if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-      return new Date(ms).toLocaleDateString();
+      return formatShortDate(ms);
+    }
+
+    function formatDateTime(ms) {
+      if (!Number.isFinite(ms)) return "—";
+      const d = new Date(ms);
+      return d.toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit"
+      });
+    }
+
+    function formatShortDate(ms) {
+      if (!Number.isFinite(ms)) return "—";
+      const d = new Date(ms);
+      return d.toLocaleDateString(undefined, {
+        month: "short",
+        day: "numeric",
+        year: "numeric"
+      });
+    }
+
+    function formatShortDateTime(ms) {
+      if (!Number.isFinite(ms)) return "—";
+      const d = new Date(ms);
+      const md = d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+      const hm = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+      return `${md}, ${hm}`;
+    }
+
+    function formatDateRange(startMs, endMs) {
+      if (!Number.isFinite(startMs) && !Number.isFinite(endMs)) return "";
+      if (!Number.isFinite(startMs)) return formatDateTime(endMs);
+      if (!Number.isFinite(endMs)) return formatDateTime(startMs);
+      const s = new Date(startMs);
+      const e = new Date(endMs);
+      const sameDay = s.getFullYear() === e.getFullYear() && s.getMonth() === e.getMonth() && s.getDate() === e.getDate();
+      if (sameDay) {
+        return `${formatShortDate(startMs)} (${s.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false })} → ${e.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false })})`;
+      }
+      return `${formatShortDateTime(startMs)} → ${formatShortDateTime(endMs)}, ${e.getFullYear()}`;
+    }
+
+    function formatBucketDateRange(startMs, endMs) {
+      if (!Number.isFinite(startMs) && !Number.isFinite(endMs)) return "—";
+      if (!Number.isFinite(startMs)) return formatShortDateTime(endMs);
+      if (!Number.isFinite(endMs)) return formatShortDateTime(startMs);
+      const s = new Date(startMs);
+      const e = new Date(endMs);
+      const sameDay = s.getFullYear() === e.getFullYear() && s.getMonth() === e.getMonth() && s.getDate() === e.getDate();
+      if (sameDay) return formatShortDateTime(endMs);
+      const sMd = s.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+      const eMd = e.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+      return `${sMd}–${eMd}`;
+    }
+
+    function resolveStepTimestampMs(stage, step, fallbackMs = null) {
+      const recs = stage?.rawRecords || [];
+      if (typeof step === "number" && recs.length > 0) {
+        let best = null;
+        let bestDiff = Infinity;
+        for (let i = 0; i < recs.length; i++) {
+          const r = recs[i];
+          if (typeof r.timestamp !== "number" || typeof r.global_step !== "number") continue;
+          const diff = Math.abs(r.global_step - step);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            best = r.timestamp * 1000;
+            if (diff === 0) break;
+          }
+        }
+        if (best !== null && bestDiff <= 25) return best;
+      }
+      return Number.isFinite(fallbackMs) ? fallbackMs : null;
     }
 
     function buildAsciiBar(current, total, width = 12) {
@@ -1290,7 +1373,7 @@
       if (spinIcon) spinIcon.classList.add("fa-spin");
 
       let updatedAny = false;
-      const nowStr = new Date().toLocaleTimeString();
+      const nowStr = formatDateTime(Date.now());
 
       try {
         // Priority 1: Linked Workspace Directory Handle
@@ -1379,7 +1462,8 @@
       for (const fname of ["memory.pt", "config.json", ".complete"]) {
         const info = await probeHttpFile(`checkpoints/qwen4_warmstart/${fname}`);
         if (info) {
-          warmFiles.push(`${fname}${info.size !== null ? ` (${formatBytes(info.size)})` : ""}`);
+          const parts = [info.size !== null ? formatBytes(info.size) : null, info.lastModifiedMs ? formatShortDateTime(info.lastModifiedMs) : null].filter(Boolean);
+          warmFiles.push(`${fname}${parts.length ? ` (${parts.join(" • ")})` : ""}`);
         }
       }
       if (warmFiles.length > 0) {
@@ -1415,7 +1499,7 @@
               const modHdr = resp.headers.get("last-modified");
               const modMs = modHdr ? Date.parse(modHdr) : null;
               ingestMetricsHistoryJsonl(text, stageKey, modMs);
-              discoveredFiles.push(`metrics_history.jsonl (${formatBytes(text.length)})`);
+              discoveredFiles.push(`metrics_history.jsonl (${formatBytes(text.length)}${modMs ? ` • ${formatShortDateTime(modMs)}` : ""})`);
               foundStages.push(stage.folderName);
               anyRead = true;
             }
@@ -1432,7 +1516,8 @@
         for (const t of probeTargets) {
           const info = await probeHttpFile(`${stageDir}/${t.rel}`);
           if (info) {
-            discoveredFiles.push(`${t.label}${info.size !== null ? ` (${formatBytes(info.size)})` : ""}`);
+            const parts = [info.size !== null ? formatBytes(info.size) : null, info.lastModifiedMs ? formatShortDateTime(info.lastModifiedMs) : null].filter(Boolean);
+            discoveredFiles.push(`${t.label}${parts.length ? ` (${parts.join(" • ")})` : ""}`);
           }
         }
 
@@ -1444,7 +1529,8 @@
         for (const epDir of epochDirs) {
           const info = await probeHttpFile(`${stageDir}/${epDir}/memory.pt`);
           if (info) {
-            discoveredFiles.push(`${epDir}\\memory.pt (${formatBytes(info.size)})`);
+            const parts = [info.size !== null ? formatBytes(info.size) : null, info.lastModifiedMs ? formatShortDateTime(info.lastModifiedMs) : null].filter(Boolean);
+            discoveredFiles.push(`${epDir}\\memory.pt (${parts.join(" • ")})`);
           }
         }
 
@@ -1478,8 +1564,10 @@
               const csvResp = await fetch(`${stageDir}/logs/${ver}/metrics.csv?t=${Date.now()}`, { cache: "no-store" });
               if (csvResp.ok) {
                 const csvText = await csvResp.text();
+                const csvModHdr = csvResp.headers.get("last-modified");
+                const csvModMs = csvModHdr ? Date.parse(csvModHdr) : null;
                 if (csvText && csvText.includes("val_loss")) {
-                  if (ingestMetricsCsv(csvText, stageKey, true, ver)) {
+                  if (ingestMetricsCsv(csvText, stageKey, true, ver, csvModMs)) {
                     anyRead = true;
                   }
                 }
@@ -1516,16 +1604,18 @@
       const card = STORAGE_CARDS[stageKey];
       if (!stage || !card) return;
 
+      const dateSpan = formatDateRange(stage.firstTimestampMs, stage.lastModifiedMs);
+      const dateSuffix = dateSpan ? ` • ${dateSpan}` : "";
       if (stage.hasEpochCheckpoint && stage.loaded) {
         const isDone = stage.completedEpochs.length >= stage.totalEpochs;
         card.badge = isDone ? "Completed" : `Ep ${stage.completedEpochs.length}/${stage.totalEpochs} Saved`;
         card.color = isDone ? "emerald" : "indigo";
-        card.meta = `Step ${stage.currentStep?.toLocaleString() ?? "?"} • EMA Loss: ${stage.emaLoss !== null ? stage.emaLoss.toFixed(4) : "—"} • ${stage.completedEpochs.join(", ")}`;
+        card.meta = `Step ${stage.currentStep?.toLocaleString() ?? "?"} • EMA: ${stage.emaLoss !== null ? stage.emaLoss.toFixed(4) : "—"} • ${stage.completedEpochs.join(", ")}${dateSuffix}`;
       } else if (stage.loaded) {
         const pct = stage.totalMicroSteps ? ` (${((stage.currentMicroStep / stage.totalMicroSteps) * 100).toFixed(1)}%)` : "";
         card.badge = "Active Run";
         card.color = "indigo";
-        card.meta = `Step ${stage.currentStep?.toLocaleString() ?? "?"}${pct} • EMA Loss: ${stage.emaLoss !== null ? stage.emaLoss.toFixed(4) : "—"} • Updated ${formatRelativeTime(stage.lastModifiedMs)}`;
+        card.meta = `Step ${stage.currentStep?.toLocaleString() ?? "?"}${pct} • EMA: ${stage.emaLoss !== null ? stage.emaLoss.toFixed(4) : "—"}${dateSuffix}`;
       } else if (card.files.length > 0) {
         card.badge = "Files Present";
         card.color = "slate";
@@ -1648,11 +1738,18 @@
       const icon = document.getElementById("healthIcon");
       const statusBadge = document.getElementById("healthStatusBadge");
       const stepLabel = document.getElementById("healthStepLabel");
+      const dateRangeBadge = document.getElementById("healthDateRange");
+      const chartDateEl = document.getElementById("chartDateRange");
       const summaryText = document.getElementById("healthSummaryText");
       const bannerValLabel = document.getElementById("bannerValLabel");
       const bannerValLoss = document.getElementById("bannerValLoss");
 
       if (!stage.loaded) {
+        if (dateRangeBadge) {
+          dateRangeBadge.classList.add("hidden");
+          dateRangeBadge.classList.remove("inline-flex");
+        }
+        if (chartDateEl) chartDateEl.textContent = "";
         banner.className = "relative hover:z-50 rounded-2xl p-4 bg-gradient-to-r from-slate-900 via-slate-900 to-indigo-950/60 border border-slate-700/70 flex flex-col sm:flex-row sm:items-center justify-between gap-4";
         iconBox.className = "w-11 h-11 rounded-xl bg-slate-800 border border-slate-700 flex items-center justify-center shrink-0";
         icon.className = "fa-solid fa-satellite-dish text-indigo-400 text-xl";
@@ -1679,7 +1776,7 @@
 
         document.getElementById("bucketTableBody").innerHTML = `
           <tr>
-            <td colspan="8" class="py-10 px-4 text-center font-sans text-slate-400">
+            <td colspan="9" class="py-10 px-4 text-center font-sans text-slate-400">
               No live metrics loaded for <code class="text-indigo-300 font-mono">${escapeHtml(stage.dir)}</code> yet.
             </td>
           </tr>
@@ -1700,6 +1797,18 @@
       statusBadge.className = "text-xs font-bold uppercase tracking-wider text-emerald-400";
       statusBadge.textContent = isComplete ? "Stage Completed" : "Live Qwen4 Telemetry";
       stepLabel.textContent = `• Epoch ${stage.currentEpoch}/${stage.totalEpochs} • Step ${stage.currentStep.toLocaleString()} (mstep ${stage.currentMicroStep?.toLocaleString() ?? "?"}/${stage.totalMicroSteps?.toLocaleString() ?? "?"}, ${pctStr})`;
+      const runDateRange = formatDateRange(stage.firstTimestampMs, stage.lastModifiedMs);
+      if (dateRangeBadge) {
+        if (runDateRange) {
+          dateRangeBadge.innerHTML = `<i class="fa-regular fa-calendar text-indigo-400"></i><span>${escapeHtml(runDateRange)}</span>`;
+          dateRangeBadge.classList.remove("hidden");
+          dateRangeBadge.classList.add("inline-flex");
+        } else {
+          dateRangeBadge.classList.add("hidden");
+          dateRangeBadge.classList.remove("inline-flex");
+        }
+      }
+      if (chartDateEl) chartDateEl.textContent = runDateRange;
 
       const firstBucket = stage.buckets[0];
       const latestBucket = stage.buckets[stage.buckets.length - 1];
@@ -1750,9 +1859,16 @@
 
       const displaySpeed = stage.speedSecPerStep ?? stage.emaStepTimeS;
       document.getElementById("kpiSpeed").textContent = displaySpeed !== null ? `${displaySpeed.toFixed(1)} s/st` : "—";
-      document.getElementById("kpiETA").textContent = isComplete
-        ? "Epoch Complete"
-        : `Epoch ETA: ${stage.etaEpoch || "—"}`;
+      if (isComplete) {
+        document.getElementById("kpiETA").textContent = stage.lastModifiedMs
+          ? `Done • ${formatShortDate(stage.lastModifiedMs)}`
+          : "Epoch Complete";
+      } else if (stage.etaEpoch && Number.isFinite(stage.etaEpochSeconds)) {
+        const estDoneMs = (stage.lastModifiedMs || Date.now()) + stage.etaEpochSeconds * 1000;
+        document.getElementById("kpiETA").textContent = `Ep ETA: ${stage.etaEpoch} (${formatShortDateTime(estDoneMs)})`;
+      } else {
+        document.getElementById("kpiETA").textContent = `Epoch ETA: ${stage.etaEpoch || "—"}`;
+      }
 
       document.getElementById("verbProjStd").textContent = stage.projStd !== null ? stage.projStd.toFixed(5) : "—";
       document.getElementById("verbGradNorm").textContent = stage.gradNorm !== null ? stage.gradNorm.toFixed(4) : "—";
@@ -1767,11 +1883,13 @@
         const deltaColor = delta === null ? "text-slate-500" : (delta <= 0 ? "text-emerald-400 font-semibold" : "text-amber-400");
         const minPpl = Math.exp(b.min).toFixed(2);
         const verbClass = currentViewMode === "verbose" ? "" : "hidden";
+        const dateStr = formatBucketDateRange(b.startMs, b.endMs);
 
         const tr = document.createElement("tr");
         tr.className = "hover:bg-slate-800/40 transition-colors";
         tr.innerHTML = `
           <td class="py-2.5 px-3 font-semibold text-white whitespace-nowrap">${escapeHtml(b.range)}</td>
+          <td class="py-2.5 px-3 text-slate-400 whitespace-nowrap" title="${escapeHtml(formatDateRange(b.startMs, b.endMs))}">${escapeHtml(dateStr)}</td>
           <td class="py-2.5 px-3 text-slate-400">${b.n}</td>
           <td class="py-2.5 px-3 text-indigo-300 font-semibold">${b.mean.toFixed(4)}</td>
           <td class="py-2.5 px-3 ${deltaColor}">${deltaStr}</td>
@@ -1817,6 +1935,8 @@
             ? `epoch-${String(h.epoch).padStart(2, "0")} (Ep ${h.epoch + 1})`
             : `Val #${idx + 1}`;
           const stepTag = h.step !== null ? `st ${h.step}` : "—";
+          const valDateMs = resolveStepTimestampMs(stage, h.step, h.timestampMs);
+          const dateTag = valDateMs ? formatShortDateTime(valDateMs) : "—";
           const ppl = Math.exp(h.valLoss).toFixed(2);
           const badges = [
             isBest ? `<span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[9px] font-bold">BEST</span>` : "",
@@ -1826,9 +1946,10 @@
           return `
             <tr class="border-t border-slate-800/70 ${isBest ? "bg-emerald-950/25" : ""}">
               <td class="py-1.5 pr-2 text-slate-200 whitespace-nowrap">${escapeHtml(epTag)}</td>
-              <td class="py-1.5 px-2 text-slate-400 whitespace-nowrap">${escapeHtml(stepTag)}</td>
-              <td class="py-1.5 px-2 font-bold ${isBest ? "text-emerald-300" : "text-amber-300"} whitespace-nowrap">${h.valLoss.toFixed(4)}</td>
-              <td class="py-1.5 px-2 text-slate-300 whitespace-nowrap">${ppl}</td>
+              <td class="py-1.5 px-1.5 text-slate-400 whitespace-nowrap">${escapeHtml(dateTag)}</td>
+              <td class="py-1.5 px-1.5 text-slate-400 whitespace-nowrap">${escapeHtml(stepTag)}</td>
+              <td class="py-1.5 px-1.5 font-bold ${isBest ? "text-emerald-300" : "text-amber-300"} whitespace-nowrap">${h.valLoss.toFixed(4)}</td>
+              <td class="py-1.5 px-1.5 text-slate-300 whitespace-nowrap">${ppl}</td>
               <td class="py-1.5 pl-1 text-right whitespace-nowrap">${badges}</td>
             </tr>
           `;
@@ -1850,9 +1971,10 @@
               <thead>
                 <tr class="text-[10px] text-slate-500 uppercase">
                   <th class="text-left pb-1 pr-2 font-normal">Epoch</th>
-                  <th class="text-left pb-1 px-2 font-normal">Step</th>
-                  <th class="text-left pb-1 px-2 font-normal">Val Loss</th>
-                  <th class="text-left pb-1 px-2 font-normal">PPL</th>
+                  <th class="text-left pb-1 px-1.5 font-normal">Date</th>
+                  <th class="text-left pb-1 px-1.5 font-normal">Step</th>
+                  <th class="text-left pb-1 px-1.5 font-normal">Val Loss</th>
+                  <th class="text-left pb-1 px-1.5 font-normal">PPL</th>
                   <th class="text-right pb-1 pl-1 font-normal">Tag</th>
                 </tr>
               </thead>
@@ -2016,10 +2138,12 @@
           const epStr = vp.epoch !== null ? `Ep ${vp.epoch + 1}` : "Val";
           const labelAnchor = vp.sx > padL + plotW * 0.65 ? "end" : "start";
           const labelDx = labelAnchor === "end" ? -7 : 7;
+          const vpDateMs = resolveStepTimestampMs(stage, vp.step, vp.timestampMs);
+          const vpDatePart = vpDateMs ? ` • ${formatDateTime(vpDateMs)}` : "";
           valSvg += `
             <line x1="${padL}" y1="${vp.sy.toFixed(1)}" x2="${w - padR}" y2="${vp.sy.toFixed(1)}" stroke="#fbbf24" stroke-width="1.2" stroke-opacity="0.45" stroke-dasharray="5,4" />
             <circle cx="${vp.sx.toFixed(1)}" cy="${vp.sy.toFixed(1)}" r="4.8" fill="#fbbf24" stroke="#0f172a" stroke-width="1.8">
-              <title>${escapeHtml(stage.shortName)} • ${epStr}${vp.step !== null ? ` @ Step ${vp.step}` : ""}: val_loss = ${vp.valLoss.toFixed(4)} (PPL ${Math.exp(vp.valLoss).toFixed(2)})</title>
+              <title>${escapeHtml(stage.shortName)} • ${epStr}${vp.step !== null ? ` @ Step ${vp.step}` : ""}${vpDatePart}: val_loss = ${vp.valLoss.toFixed(4)} (PPL ${Math.exp(vp.valLoss).toFixed(2)})</title>
             </circle>
             <text x="${(vp.sx + labelDx).toFixed(1)}" y="${(vp.sy - 7).toFixed(1)}" text-anchor="${labelAnchor}" fill="#fbbf24" font-size="9.5" font-family="JetBrains Mono">${epStr} val=${vp.valLoss.toFixed(4)}</text>
           `;
@@ -2028,9 +2152,11 @@
           valSvg += `<polyline fill="none" stroke="#fbbf24" stroke-width="2" stroke-dasharray="5,3" points="${valPolyPts}" />`;
           plottedVals.forEach((vp, idx) => {
             const epStr = vp.epoch !== null ? `epoch-${String(vp.epoch).padStart(2, "0")} (Ep ${vp.epoch + 1})` : `Val #${idx + 1}`;
+            const vpDateMs = resolveStepTimestampMs(stage, vp.step, vp.timestampMs);
+            const vpDatePart = vpDateMs ? ` • ${formatDateTime(vpDateMs)}` : "";
             const ringColor = vp.isBest ? "#34d399" : "#0f172a";
             const radius = vp.isBest ? 5.2 : 4.2;
-            const tip = `${stage.shortName} • ${epStr}${vp.step !== null ? ` @ Step ${vp.step}` : ""}: val_loss = ${vp.valLoss.toFixed(4)} (PPL ${Math.exp(vp.valLoss).toFixed(2)})${vp.isBest ? " [BEST]" : ""}`;
+            const tip = `${stage.shortName} • ${epStr}${vp.step !== null ? ` @ Step ${vp.step}` : ""}${vpDatePart}: val_loss = ${vp.valLoss.toFixed(4)} (PPL ${Math.exp(vp.valLoss).toFixed(2)})${vp.isBest ? " [BEST]" : ""}`;
             valSvg += `
               <circle cx="${vp.sx.toFixed(1)}" cy="${vp.sy.toFixed(1)}" r="${radius}" fill="#fbbf24" stroke="${ringColor}" stroke-width="${vp.isBest ? 2 : 1.5}">
                 <title>${escapeHtml(tip)}</title>
@@ -2051,12 +2177,14 @@
         const cx = bucketMidX(b);
         const cyMean = yPos(b.mean);
         const cyMin = yPos(b.min);
+        const bDate = formatDateRange(b.startMs, b.endMs);
+        const bDatePart = bDate ? ` • ${bDate}` : "";
         dotsHtml += `
           <circle cx="${cx}" cy="${cyMean}" r="4" fill="#818cf8" stroke="#0f172a" stroke-width="1.5">
-            <title>${escapeHtml(b.range)} (n=${b.n}): Mean Loss = ${b.mean.toFixed(4)}</title>
+            <title>${escapeHtml(b.range)} (n=${b.n}${bDatePart}): Mean Loss = ${b.mean.toFixed(4)}</title>
           </circle>
           <circle cx="${cx}" cy="${cyMin}" r="3.2" fill="#34d399" stroke="#0f172a" stroke-width="1.5">
-            <title>${escapeHtml(b.range)} (n=${b.n}): Min Loss = ${b.min.toFixed(4)}</title>
+            <title>${escapeHtml(b.range)} (n=${b.n}${bDatePart}): Min Loss = ${b.min.toFixed(4)}</title>
           </circle>
         `;
       });
@@ -2109,7 +2237,7 @@
       const syncLabel = document.getElementById("logLastSyncTime");
       if (syncLabel) {
         syncLabel.textContent = streamText
-          ? `Live (${sourceLabel} @ ${new Date().toLocaleTimeString()})`
+          ? `Live (${sourceLabel} @ ${formatShortDateTime(Date.now())})`
           : `No live stream for ${STAGE_DATA[stageKey].shortName} yet`;
       }
       parseConsoleLogInput();
@@ -2193,7 +2321,8 @@
         return;
       }
 
-      // Supports both Qwen4 and legacy Gemma4 tags
+      // Supports both Qwen4 and legacy Gemma4 tags, with optional leading [date] stamp
+      const datePrefixRegex = /^\[([^\]]+)\]\s*(?=\[(?:Qwen4|Gemma4)(?:Metrics|Heartbeat)\])/;
       const metricsRegex = /\[(?:Qwen4|Gemma4)Metrics\]\s*(Ep\s*\d+(?:\/\d+)?).*?Step\s+(\d+)\s+\(mstep\s+(\d+)(?:\/(\d+|\?))?\)\s*(?:\|\s*Loss:\s*([\d.]+)\s*\(EMA:\s*([\d.]+)\)\s*)?\|\s*LR:\s*([\deE.+-]+)\s*\|\s*GradNorm:\s*([\d.]+)\s*\|\s*ProjStd:\s*([\d.]+)\s*\|\s*([\d.]+)s\/step.*?EpETA:\s*([^|]+)\|\s*StageETA:\s*([^|]+)\|\s*(?:VRAM|Dev):\s*([^|]+)/;
       const qwenHbRegex = /\[(?:Qwen4|Gemma4)Heartbeat\]\s*(Ep\s*\d+).*?mstep\s+(\d+)\/(\d+|\?)\s+\(step=(\d+)\)(?:\s*\|\s*RunLoss:\s*([\d.]+))?\s*\|\s*Elapsed:\s*([\d:d\s]+)/;
       const legacyHbRegex = /\[(?:Qwen4|Gemma4)Heartbeat\]\s*(Ep\s*\d+).*?Accumulating micro-batch\s+(\d+)\/(\d+)\s+\(last committed step=(\d+)\)(?:\s*\|\s*RunLoss:\s*([\d.]+))?\s*\|\s*Elapsed:\s*([\d:d\s]+)/;
@@ -2204,11 +2333,14 @@
       const parsedEvents = [];
 
       lines.forEach((line) => {
+        const dm = line.match(datePrefixRegex);
+        const dateStamp = dm ? dm[1] : null;
         let m;
         if ((m = line.match(metricsRegex))) {
           parsedEvents.push({
             type: "metrics",
             important: true,
+            dateStamp,
             ep: m[1].trim(),
             step: parseInt(m[2], 10),
             mstep: parseInt(m[3], 10),
@@ -2276,8 +2408,9 @@
           card.className = "p-3.5 rounded-xl bg-indigo-950/40 border border-indigo-500/40 space-y-2";
           card.innerHTML = `
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-2">
+              <div class="flex items-center gap-2 flex-wrap">
                 <span class="px-2 py-0.5 text-[11px] font-mono font-bold rounded bg-indigo-600 text-white">STEP ${ev.step}</span>
+                ${ev.dateStamp ? `<span class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-900 border border-slate-700 text-slate-300">${escapeHtml(ev.dateStamp)}</span>` : ""}
                 <span class="text-xs font-semibold text-white">${escapeHtml(ev.ep)} • ${escapeHtml(pctStr)}</span>
               </div>
               <span class="text-xs font-mono text-emerald-400 font-bold">${escapeHtml(lossStr)}</span>
@@ -2437,7 +2570,7 @@
 
     async function runLiveBrowserFileChecks() {
       const reportEl = document.getElementById("browserCheckReport");
-      const lines = [`<div class="text-indigo-400 font-semibold">// Live Qwen4 Workspace Integrity Report (${new Date().toLocaleTimeString()})</div>`];
+      const lines = [`<div class="text-indigo-400 font-semibold">// Live Qwen4 Workspace Integrity Report (${formatDateTime(Date.now())})</div>`];
 
       if (directoryHandle) {
         try {
@@ -2469,7 +2602,8 @@
           STAGE_KEYS.forEach(k => {
             const s = STAGE_DATA[k];
             if (s.loaded) {
-              lines.push(`<div class="text-emerald-400">[LIVE] ${s.dir}: ${s.rawRecords.length} steps (latest step=${s.currentStep}, EMA=${s.emaLoss?.toFixed(4) ?? "—"}, epochs saved: ${s.completedEpochs.join(", ") || "none"})</div>`);
+              const dt = s.lastModifiedMs ? `, updated ${formatShortDateTime(s.lastModifiedMs)}` : "";
+              lines.push(`<div class="text-emerald-400">[LIVE] ${s.dir}: ${s.rawRecords.length} steps (latest step=${s.currentStep}, EMA=${s.emaLoss?.toFixed(4) ?? "—"}, epochs saved: ${s.completedEpochs.join(", ") || "none"}${dt})</div>`);
             } else {
               lines.push(`<div class="text-slate-400">[IDLE] ${s.dir}: no metrics_history.jsonl yet</div>`);
             }
@@ -2497,7 +2631,8 @@
         for (const f of httpProbes) {
           const info = await probeHttpFile(f);
           if (info) {
-            lines.push(`<div class="text-emerald-400">[OK]   ${f} (${info.size !== null ? formatBytes(info.size) : "present"})</div>`);
+            const dt = info.lastModifiedMs ? ` • ${formatShortDateTime(info.lastModifiedMs)}` : "";
+            lines.push(`<div class="text-emerald-400">[OK]   ${f} (${info.size !== null ? formatBytes(info.size) : "present"}${dt})</div>`);
           } else {
             lines.push(`<div class="text-amber-400">[MISS] ${f}</div>`);
           }
@@ -2505,7 +2640,8 @@
         STAGE_KEYS.forEach(k => {
           const s = STAGE_DATA[k];
           if (s.loaded) {
-            lines.push(`<div class="text-emerald-400">[LIVE] ${s.dir}: ${s.rawRecords.length} steps (latest step=${s.currentStep}, EMA=${s.emaLoss?.toFixed(4) ?? "—"}, epochs saved: ${s.completedEpochs.join(", ") || "none"})</div>`);
+            const dt = s.lastModifiedMs ? `, updated ${formatShortDateTime(s.lastModifiedMs)}` : "";
+            lines.push(`<div class="text-emerald-400">[LIVE] ${s.dir}: ${s.rawRecords.length} steps (latest step=${s.currentStep}, EMA=${s.emaLoss?.toFixed(4) ?? "—"}, epochs saved: ${s.completedEpochs.join(", ") || "none"}${dt})</div>`);
           } else {
             lines.push(`<div class="text-slate-400">[IDLE] ${s.dir}: no metrics_history.jsonl yet</div>`);
           }
@@ -2696,7 +2832,7 @@ python train.py --config ${filename} \`
         for await (const [name, handle] of warmDir.entries()) {
           if (handle.kind === "file") {
             const f = await handle.getFile();
-            warmFiles.push(`${name} (${formatBytes(f.size)})`);
+            warmFiles.push(`${name} (${formatBytes(f.size)} • ${formatShortDateTime(f.lastModified)})`);
           }
         }
         STORAGE_CARDS.warmstart.files = warmFiles.sort();
@@ -2723,7 +2859,7 @@ python train.py --config ${filename} \`
             for await (const [name, handle] of sDir.entries()) {
               if (handle.kind === "file") {
                 const f = await handle.getFile();
-                discoveredFiles.push(`${name} (${formatBytes(f.size)})`);
+                discoveredFiles.push(`${name} (${formatBytes(f.size)} • ${formatShortDateTime(f.lastModified)})`);
                 if (name === "metrics_history.jsonl") {
                   const text = await f.text();
                   ingestMetricsHistoryJsonl(text, stageKey, f.lastModified);
@@ -2740,7 +2876,7 @@ python train.py --config ${filename} \`
                 try {
                   const memH = await handle.getFileHandle("memory.pt");
                   const memF = await memH.getFile();
-                  discoveredFiles.push(`${name}\\memory.pt (${formatBytes(memF.size)})`);
+                  discoveredFiles.push(`${name}\\memory.pt (${formatBytes(memF.size)} • ${formatShortDateTime(memF.lastModified)})`);
                 } catch {}
               }
             }
@@ -2753,7 +2889,7 @@ python train.py --config ${filename} \`
               const resDir = await sDir.getDirectoryHandle("resume_latest");
               const stH = await resDir.getFileHandle("trainer_state.pt");
               const stF = await stH.getFile();
-              discoveredFiles.push(`resume_latest\\trainer_state.pt (${formatBytes(stF.size)})`);
+              discoveredFiles.push(`resume_latest\\trainer_state.pt (${formatBytes(stF.size)} • ${formatShortDateTime(stF.lastModified)})`);
             } catch {}
 
             // Scan ALL logs/version_N/metrics.csv chronologically (oldest -> newest) to collect every val_loss
@@ -2778,7 +2914,7 @@ python train.py --config ${filename} \`
                     const csvH = await vd.handle.getFileHandle("metrics.csv");
                     const csvF = await csvH.getFile();
                     const csvText = await csvF.text();
-                    if (csvText.includes("val_loss") && ingestMetricsCsv(csvText, stageKey, true, vd.name)) {
+                    if (csvText.includes("val_loss") && ingestMetricsCsv(csvText, stageKey, true, vd.name, csvF.lastModified)) {
                       anyRead = true;
                     }
                   } catch {}
@@ -2829,7 +2965,7 @@ python train.py --config ${filename} \`
             renderOneShotScripts();
             syncConsoleTextareaIfUnpinned(targetKey, file.name);
             document.getElementById("liveSourceBadge").textContent = `Source: Imported File (${file.name})`;
-            document.getElementById("lastSyncedTimestamp").textContent = `Last synced: ${new Date().toLocaleTimeString()}`;
+            document.getElementById("lastSyncedTimestamp").textContent = `Last synced: ${formatDateTime(Date.now())}`;
             showToast(`Loaded ${file.name} into ${STAGE_DATA[targetKey].shortName}!`, "success");
           } else if (file.name.endsWith(".log") || file.name.endsWith(".txt")) {
             document.getElementById("rawLogInput").value = content;
@@ -2837,7 +2973,7 @@ python train.py --config ${filename} \`
             switchTab("parser");
             showToast(`Parsed console log from ${file.name}!`, "success");
           } else if (file.name.endsWith(".csv")) {
-            const ok = ingestMetricsCsv(content, activeStageKey, false);
+            const ok = ingestMetricsCsv(content, activeStageKey, false, file.name, file.lastModified);
             if (!ok) showToast(`No val_loss rows found in ${file.name}.`, "info");
           } else if (file.name.endsWith(".yaml") || file.name.endsWith(".yml")) {
             document.getElementById("yamlCodeOutput").textContent = content;
@@ -2957,6 +3093,10 @@ python train.py --config ${filename} \`
       stage.vramPeak = typeof latestRec.vram_peak_gb === "number" ? latestRec.vram_peak_gb : null;
       stage.vramResv = typeof latestRec.vram_reserved_gb === "number" ? latestRec.vram_reserved_gb : null;
 
+      const firstRec = sortedRecords[0];
+      if (firstRec && typeof firstRec.timestamp === "number") {
+        stage.firstTimestampMs = firstRec.timestamp * 1000;
+      }
       if (typeof latestRec.timestamp === "number") {
         stage.lastModifiedMs = latestRec.timestamp * 1000;
       } else if (fileModifiedMs) {
@@ -2988,9 +3128,11 @@ python train.py --config ${filename} \`
 
         const stepSec = stage.emaStepTimeS ?? stage.speedSecPerStep;
         if (typeof latestRec.eta_epoch_s === "number") {
+          stage.etaEpochSeconds = latestRec.eta_epoch_s;
           stage.etaEpoch = formatDurationSec(latestRec.eta_epoch_s);
         } else if (stepSec) {
-          stage.etaEpoch = formatDurationSec(remStepsEpoch * stepSec);
+          stage.etaEpochSeconds = remStepsEpoch * stepSec;
+          stage.etaEpoch = formatDurationSec(stage.etaEpochSeconds);
           stage.etaStage = formatDurationSec((remStepsEpoch + remStepsAfter) * stepSec);
         }
       } else if (stage.stepsPerEpoch) {
@@ -3024,7 +3166,12 @@ python train.py --config ${filename} \`
         if (typeof loss === "number" && typeof r.global_step === "number") {
           const bIdx = Math.floor((r.global_step - 1) / bucketSize);
           if (!groups.has(bIdx)) groups.set(bIdx, []);
-          groups.get(bIdx).push({ step: r.global_step, loss, lr: r.lr });
+          groups.get(bIdx).push({
+            step: r.global_step,
+            loss,
+            lr: r.lr,
+            tsMs: typeof r.timestamp === "number" ? r.timestamp * 1000 : null
+          });
         }
       });
 
@@ -3037,11 +3184,16 @@ python train.py --config ${filename} \`
         const startStep = bIdx * bucketSize + 1;
         const endStep = (bIdx + 1) * bucketSize;
         const midStep = (arr[0].step + arr[arr.length - 1].step) / 2;
+        const tsList = arr.map(x => x.tsMs).filter(t => Number.isFinite(t));
+        const startMs = tsList.length > 0 ? tsList[0] : null;
+        const endMs = tsList.length > 0 ? tsList[tsList.length - 1] : null;
         newBuckets.push({
           range: `Steps ${String(startStep).padStart(4, " ")}-${String(endStep).padStart(4, " ")}`,
           start: startStep,
           end: endStep,
           midStep,
+          startMs,
+          endMs,
           n: arr.length,
           mean,
           min,
@@ -3105,8 +3257,10 @@ python train.py --config ${filename} \`
         const vResvPart = typeof r.vram_reserved_gb === "number" ? ` (Resv: ${r.vram_reserved_gb.toFixed(1)}GB)` : "";
         const saveIn = 50 - (r.global_step % 50);
 
+        const datePrefix = typeof r.timestamp === "number" ? `[${formatShortDateTime(r.timestamp * 1000)}] ` : "";
+
         synthLines.push(
-          `[Qwen4Metrics] Ep ${String(epNum).padStart(2, "0")}/${String(totalEp).padStart(2, "0")} ${bar} | ` +
+          `${datePrefix}[Qwen4Metrics] Ep ${String(epNum).padStart(2, "0")}/${String(totalEp).padStart(2, "0")} ${bar} | ` +
           `Step ${r.global_step} (mstep ${mstep}/${totM || "?"}) | ${lossPart}` +
           `LR: ${lrStr} | GradNorm: ${gNorm} | ProjStd: ${pStd} | ${sTime.toFixed(2)}s/step | ` +
           `Elapsed: ${elap} | EpETA: ${epEta} | StageETA: ${stEta} | ` +
@@ -3117,7 +3271,7 @@ python train.py --config ${filename} \`
       LIVE_STREAM_LOGS[stageKey] = synthLines.join("\n");
     }
 
-    function ingestMetricsCsv(csvText, stageKey, silent = false, versionLabel = null) {
+    function ingestMetricsCsv(csvText, stageKey, silent = false, versionLabel = null, fileModifiedMs = null) {
       const lines = csvText.trim().split(/\r?\n/);
       if (lines.length < 2) return false;
       const headers = lines[0].split(",").map(h => h.trim());
@@ -3145,11 +3299,13 @@ python train.py --config ${filename} \`
         const stepVal = (stepIdx !== -1 && cols[stepIdx] && cols[stepIdx].trim() !== "") ? parseInt(cols[stepIdx], 10) : null;
         const epochVal = (epochIdx !== -1 && cols[epochIdx] && cols[epochIdx].trim() !== "") ? parseInt(cols[epochIdx], 10) : null;
         const recKey = epochVal !== null ? `ep:${epochVal}` : `st:${stepVal ?? i}`;
+        const resolvedTs = resolveStepTimestampMs(stage, Number.isFinite(stepVal) ? stepVal : null, fileModifiedMs);
         byKey.set(recKey, {
           epoch: Number.isFinite(epochVal) ? epochVal : null,
           step: Number.isFinite(stepVal) ? stepVal : null,
           valLoss: val,
-          version: versionLabel
+          version: versionLabel,
+          timestampMs: resolvedTs
         });
         foundAny = true;
       }
